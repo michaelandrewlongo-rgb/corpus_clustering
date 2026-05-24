@@ -140,3 +140,24 @@ def test_neighbors_cluster_unknown_404(client_neighbors_cluster):
     r = client_neighbors_cluster.get("/neighbors/cluster/999")
     assert r.status_code == 404
     assert r.get_json()["error"] == "unknown_cluster"
+
+
+def test_neighbors_paper_uses_pgvector(client):
+    r = client.get("/neighbors/paper/W001?k=2")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["query_paper_id"] == "W001"
+    ids = [n["id"] for n in data["neighbors"]]
+    assert ids == ["W002", "W003"]
+    assert data["neighbors"][0]["cosine"] == pytest.approx(0.88, abs=1e-6)
+
+
+def test_neighbors_paper_no_embedding_409(client):
+    r = client.get("/neighbors/paper/W_NULL")
+    assert r.status_code == 409
+    assert r.get_json()["error"] == "no_embedding"
+
+
+def test_neighbors_paper_unknown_404(client):
+    r = client.get("/neighbors/paper/W_UNKNOWN")
+    assert r.status_code == 404

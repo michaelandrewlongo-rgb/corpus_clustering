@@ -60,6 +60,8 @@ def fake_db(monkeypatch):
                  "doi": "10.1/x", "year": 2021, "journal": "Spine", "primary_domain": "spine"},
         "W002": {"id": "W002", "title": "MCA thrombectomy registry", "abstract": "Multicenter ...",
                  "doi": "10.2/y", "year": 2022, "journal": "Stroke", "primary_domain": "cerebrovascular"},
+        "W_NULL": {"id": "W_NULL", "title": "no embedding", "abstract": "",
+                   "doi": "", "year": 2020, "journal": "X", "primary_domain": "spine"},
     }
 
     class FakeCursor:
@@ -68,6 +70,18 @@ def fake_db(monkeypatch):
             sql_lower = sql.lower()
             if "select 1" in sql_lower:
                 self._rows = [(1,)]
+            elif "embedding_biobert is null as null_emb" in sql_lower:
+                pid = params[0]
+                if pid not in self.papers:
+                    self._rows = []
+                else:
+                    self._rows = [(pid, pid == "W_NULL")]
+            elif "embedding_biobert <=>" in sql_lower and "order by" in sql_lower:
+                # pgvector neighbor query: ORDER BY embedding_biobert <=> (...) LIMIT k
+                self._rows = [
+                    ("W002", "MCA thrombectomy registry", 0.12, "cerebrovascular"),
+                    ("W003", "Spinal cord ischemia", 0.18, "spine"),
+                ]
             elif "where id = " in sql_lower or "id = %s" in sql_lower:
                 pid = params[0]
                 p = self.papers.get(pid)

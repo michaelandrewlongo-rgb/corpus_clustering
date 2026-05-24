@@ -240,6 +240,47 @@ def make_app() -> Flask:
                 break
         return jsonify({"query_cluster_id": cid, "neighbors": out})
 
+    @app.route("/neighbors/paper/<pid>")
+    def neighbors_paper(pid: str):
+        try:
+            k = max(1, min(50, int(request.args.get("k", 10))))
+        except ValueError:
+            return jsonify({"error": "bad_k"}), 400
+        try:
+            with db.connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, embedding_biobert IS NULL AS null_emb "
+                    "FROM works WHERE id = %s",
+                    (pid,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    cur.close()
+                    return jsonify({"error": "unknown_paper", "id": pid}), 404
+                if row[1]:
+                    cur.close()
+                    return jsonify({"error": "no_embedding", "id": pid}), 409
+                cur.execute(
+                    "SELECT id, title, embedding_biobert <=> "
+                    "(SELECT embedding_biobert FROM works WHERE id = %s) AS dist, "
+                    "primary_domain "
+                    "FROM works WHERE id <> %s AND embedding_biobert IS NOT NULL "
+                    "ORDER BY embedding_biobert <=> "
+                    "(SELECT embedding_biobert FROM works WHERE id = %s) "
+                    "LIMIT %s",
+                    (pid, pid, pid, k),
+                )
+                rows = cur.fetchall()
+                cur.close()
+        except Exception as exc:
+            return jsonify({"error": "db_error", "detail": str(exc)}), 503
+        neighbors = [
+            {"id": r[0], "title": r[1], "cosine": float(1.0 - r[2]), "primary_domain": r[3]}
+            for r in rows
+        ]
+        return jsonify({"query_paper_id": pid, "neighbors": neighbors})
+
     def _get_locate_model():
         if _locate_state["model"] is None:
             from sentence_transformers import SentenceTransformer
