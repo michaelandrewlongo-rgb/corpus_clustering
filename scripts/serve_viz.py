@@ -22,6 +22,8 @@ VIZ_DIR = ROOT / "reports" / "full" / "viz3d"
 CLUSTERS_JSON = ROOT / "reports" / "full" / "cluster_index.json"
 IDS_NPY = ROOT / "data" / "full" / "ids.npy"
 CENTROIDS_768D_NPY = ROOT / "reports" / "full" / "cluster_centroids_768d.npy"
+CENTROIDS_3D_NPY = ROOT / "reports" / "full" / "viz3d" / "cluster_centroids_3d.npy"
+DEEP_SPACE_DISTANCE = 6.0  # 3D UMAP units; tune in UAT
 LOCATE_MODEL_ID = "pritamdeka/S-PubMedBert-MS-MARCO"
 
 
@@ -259,6 +261,63 @@ def make_app() -> Flask:
             "best_cosine": best,
             "threshold_note": "high>=0.91, medium>=0.86, low<0.86 (heuristic; cosine alone can mislead for semantically adjacent off-topic queries — see rank-2/3 spread)",
             "top": top,
+        })
+
+    # --- /sector_at state (lazy-loaded 3D centroids) ---
+    _sector_state = {"centroids_3d": None, "cluster_ids": None, "clusters": None}
+
+    def _load_centroids_3d():
+        if _sector_state["centroids_3d"] is None:
+            cents = np.load(CENTROIDS_3D_NPY).astype(np.float32)
+            ci = json.loads(CLUSTERS_JSON.read_text())
+            ids = ci["meta"].get("cluster_id_order") or sorted(int(k) for k in ci["clusters"].keys())
+            _sector_state["centroids_3d"] = cents
+            _sector_state["cluster_ids"] = ids
+            _sector_state["clusters"] = ci["clusters"]
+        return _sector_state
+
+    @app.route("/sector_at")
+    def sector_at():
+        try:
+            x = float(request.args.get("x", ""))
+            y = float(request.args.get("y", ""))
+            z = float(request.args.get("z", ""))
+        except ValueError:
+            return jsonify({"error": "bad_coords", "detail": "x,y,z must be numeric"}), 400
+        try:
+            state = _load_centroids_3d()
+        except FileNotFoundError as exc:
+            return jsonify({"error": "centroids_missing", "detail": str(exc)}), 503
+        cents = state["centroids_3d"]
+        cids = state["cluster_ids"]
+        clusters = state["clusters"]
+        d = np.linalg.norm(cents - np.array([x, y, z], dtype=np.float32), axis=1)
+        order = np.argsort(d)
+        k = 5
+        nearest_idx = int(order[0])
+        nearest_cid = cids[nearest_idx]
+        nearest_entry = clusters.get(str(nearest_cid), {})
+        nearby = []
+        for idx in order[:k]:
+            cid = cids[int(idx)]
+            entry = clusters.get(str(cid), {})
+            nearby.append({
+                "cluster_id": int(cid),
+                "name": entry.get("name"),
+                "primary_domain": entry.get("primary_domain"),
+                "size": entry.get("size"),
+                "distance_3d": float(d[idx]),
+            })
+        return jsonify({
+            "query": {"x": x, "y": y, "z": z},
+            "nearest": {
+                "cluster_id": int(nearest_cid),
+                "name": nearest_entry.get("name"),
+                "primary_domain": nearest_entry.get("primary_domain"),
+                "distance_3d": float(d[nearest_idx]),
+            },
+            "is_deep_space": float(d[nearest_idx]) > DEEP_SPACE_DISTANCE,
+            "nearby": nearby,
         })
 
     return app

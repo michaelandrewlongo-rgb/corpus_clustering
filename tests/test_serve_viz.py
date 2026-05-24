@@ -77,3 +77,37 @@ def test_paper_at_index_returns_paper(client_with_ids):
 def test_paper_at_index_out_of_range(client_with_ids):
     r = client_with_ids.get("/paper_at_index/9999")
     assert r.status_code == 404
+
+
+@pytest.fixture
+def client_sector(fake_viz3d_dir, fake_clusters_json, monkeypatch):
+    import serve_viz
+    monkeypatch.setattr(serve_viz, "VIZ_DIR", fake_viz3d_dir)
+    monkeypatch.setattr(serve_viz, "CLUSTERS_JSON", fake_clusters_json)
+    monkeypatch.setattr(serve_viz, "CENTROIDS_3D_NPY", fake_viz3d_dir / "cluster_centroids_3d.npy")
+    monkeypatch.setattr(serve_viz, "_require_frontend", lambda: None)
+    app = serve_viz.make_app()
+    app.config["TESTING"] = True
+    return app.test_client()
+
+
+def test_sector_at_returns_nearest_centroid(client_sector):
+    r = client_sector.get("/sector_at?x=1.1&y=1.0&z=1.0")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["nearest"]["cluster_id"] == 1
+    assert data["is_deep_space"] is False
+    assert len(data["nearby"]) >= 1
+    distances = [n["distance_3d"] for n in data["nearby"]]
+    assert distances == sorted(distances)
+
+
+def test_sector_at_deep_space_flag(client_sector):
+    r = client_sector.get("/sector_at?x=1000&y=1000&z=1000")
+    assert r.status_code == 200
+    assert r.get_json()["is_deep_space"] is True
+
+
+def test_sector_at_bad_coords_400(client_sector):
+    r = client_sector.get("/sector_at?x=foo&y=1&z=1")
+    assert r.status_code == 400
