@@ -4,6 +4,7 @@
 // the deck.gl foreground canvas. The renderer may clear and resize this canvas.
 
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { WarpTrail } from './warp_trail.js';
 
 const STAR_COUNT = 20000;
 const STAR_RADIUS = 800;
@@ -56,6 +57,7 @@ export class GalaxyScene {
     this.scene = null;
     this.tCamera = null;
     this.starfield = null;
+    this.warpTrail = null;
     this.nebulae = [];
     this.sprites = [];
     this._hasSize = false;
@@ -64,8 +66,10 @@ export class GalaxyScene {
     this._observedResizeTarget = null;
     this._hasWindowResizeListener = false;
     this._hasCameraListener = false;
+    this._hasWarpStartListener = false;
     this._boundResize = () => this._safeCall(() => this._resize(), 'resize');
     this._boundViewState = () => this._safeCall(() => this._syncCamera(), 'camera sync');
+    this._boundWarpStart = event => this._handleWarpStart(event);
 
     try {
       const { canvas, camera, clusterIndex } = options || {};
@@ -89,6 +93,12 @@ export class GalaxyScene {
     }
 
     this.scene = new THREE.Scene();
+    try {
+      this.warpTrail = new WarpTrail(this.scene);
+    } catch (error) {
+      this.warpTrail = null;
+      GalaxyScene._warn('GalaxyScene warp trail disabled during initialization.', error);
+    }
     this.tCamera = new THREE.PerspectiveCamera(50, 1, 0.1, 5000);
     this._addStarfield();
     if (clusterIndex) {
@@ -234,6 +244,30 @@ export class GalaxyScene {
   _installCameraHandler() {
     this.cameraCtrl.addEventListener('viewstate', this._boundViewState);
     this._hasCameraListener = true;
+    if (this.warpTrail) {
+      try {
+        this.cameraCtrl.addEventListener('warpstart', this._boundWarpStart);
+        this._hasWarpStartListener = true;
+      } catch (error) {
+        this._hasWarpStartListener = false;
+        GalaxyScene._warn('GalaxyScene warp trail listener skipped.', error);
+      }
+    }
+  }
+
+  _handleWarpStart(event) {
+    if (this._disposed || !this.warpTrail) return;
+    try {
+      const detail = event && event.detail ? event.detail : {};
+      this.warpTrail.spawn({
+        from: detail.start && detail.start.target,
+        to: detail.end && detail.end.target,
+        durationMs: detail.durationMs,
+      });
+    } catch (error) {
+      GalaxyScene._warn('GalaxyScene warp trail spawn failed; disabling trail.', error);
+      this._disposeWarpTrail();
+    }
   }
 
   _addStarfield() {
@@ -500,6 +534,7 @@ export class GalaxyScene {
     const cleanups = [
       () => this._removeResizeHandlers(),
       () => this._removeCameraHandler(),
+      () => this._disposeWarpTrail(),
       () => this._disposeStarfield(),
       () => this._disposeNebulae(),
       () => this._disposeSprites(),
@@ -551,6 +586,30 @@ export class GalaxyScene {
       }
     }
     this._hasCameraListener = false;
+
+    if (
+      this._hasWarpStartListener &&
+      this.cameraCtrl &&
+      typeof this.cameraCtrl.removeEventListener === 'function'
+    ) {
+      try {
+        this.cameraCtrl.removeEventListener('warpstart', this._boundWarpStart);
+      } catch (_) {
+        // Best-effort cleanup; disable() must remain safe after partial initialization.
+      }
+    }
+    this._hasWarpStartListener = false;
+  }
+
+  _disposeWarpTrail() {
+    if (!this.warpTrail) return;
+    const warpTrail = this.warpTrail;
+    this.warpTrail = null;
+    if (typeof warpTrail.dispose === 'function') {
+      warpTrail.dispose();
+    } else if (typeof warpTrail._remove === 'function') {
+      warpTrail._remove();
+    }
   }
 
   _disposeStarfield() {
