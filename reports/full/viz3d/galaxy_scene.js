@@ -57,6 +57,7 @@ export class GalaxyScene {
     this.tCamera = null;
     this.starfield = null;
     this.nebulae = [];
+    this.sprites = [];
     this._hasSize = false;
     this._disposed = false;
     this._resizeObserver = null;
@@ -92,6 +93,7 @@ export class GalaxyScene {
     this._addStarfield();
     if (clusterIndex) {
       this._addNebulaShells(clusterIndex);
+      this._addClusterSprites(clusterIndex);
     }
     this._installResizeHandlers();
     this._installCameraHandler();
@@ -337,6 +339,106 @@ export class GalaxyScene {
     }
   }
 
+  _makeLabelTexture(text) {
+    const canvas = (typeof document !== 'undefined' && typeof document.createElement === 'function')
+      ? document.createElement('canvas')
+      : (typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(512, 128) : null);
+    if (!canvas || typeof canvas.getContext !== 'function') {
+      throw new Error('2D canvas unavailable for cluster label texture.');
+    }
+
+    canvas.width = 512;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('2D canvas context unavailable for cluster label texture.');
+    }
+
+    const label = text === undefined || text === null ? '' : String(text);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.font = '600 56px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeText(label, canvas.width / 2, canvas.height / 2, canvas.width - 32);
+    ctx.fillText(label, canvas.width / 2, canvas.height / 2, canvas.width - 32);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  _addClusterSprites(clusterIndex) {
+    if (!this.scene || !clusterIndex) return;
+
+    try {
+      if (!Array.isArray(this.sprites)) this.sprites = [];
+      if (this.sprites.length) this._disposeSprites();
+
+      if (typeof clusterIndex.all !== 'function') {
+        GalaxyScene._warn('GalaxyScene cluster labels skipped: clusterIndex must expose all().');
+        return;
+      }
+
+      let clusters = null;
+      try {
+        clusters = clusterIndex.all();
+      } catch (error) {
+        GalaxyScene._warn('GalaxyScene cluster labels skipped: clusterIndex.all() failed.', error);
+        return;
+      }
+
+      if (!clusters || typeof clusters[Symbol.iterator] !== 'function') {
+        GalaxyScene._warn('GalaxyScene cluster labels skipped: clusterIndex.all() did not return an iterable.');
+        return;
+      }
+
+      for (const cluster of clusters) {
+        let texture = null;
+        let material = null;
+        let sprite = null;
+        try {
+          if (!cluster || typeof cluster !== 'object') continue;
+          const centroid = GalaxyScene._toFiniteVector3(cluster.centroid_3d);
+          if (!centroid) continue;
+
+          const clusterId = cluster.cluster_id;
+          const label = cluster.name || `C${clusterId}`;
+          texture = this._makeLabelTexture(label);
+          material = new THREE.SpriteMaterial({
+            map: texture,
+            transparent: true,
+            depthWrite: false,
+          });
+          sprite = new THREE.Sprite(material);
+          sprite.position.set(centroid[0], centroid[1], centroid[2]);
+          const s = cluster.is_subcluster ? 2.0 : 4.0;
+          sprite.scale.set(s * 4, s, 1);
+          this.scene.add(sprite);
+          this.sprites.push(sprite);
+        } catch (error) {
+          if (sprite) {
+            this._disposeSprite(sprite);
+          } else if (material) {
+            GalaxyScene._disposeMaterial(material);
+          } else {
+            GalaxyScene._disposeTexture(texture);
+          }
+          const clusterId = cluster && cluster.cluster_id !== undefined ? cluster.cluster_id : '?';
+          GalaxyScene._warn(`GalaxyScene cluster label skipped for cluster ${String(clusterId)}.`, error);
+        }
+      }
+    } catch (error) {
+      GalaxyScene._warn('GalaxyScene cluster labels skipped after an unexpected error.', error);
+    }
+  }
+
   _resize() {
     if (!this.renderer || !this.tCamera || !this.canvas) {
       this._hasSize = false;
@@ -400,6 +502,7 @@ export class GalaxyScene {
       () => this._removeCameraHandler(),
       () => this._disposeStarfield(),
       () => this._disposeNebulae(),
+      () => this._disposeSprites(),
       () => this._clearScene(),
       () => this._disposeRenderer(),
     ];
@@ -492,6 +595,32 @@ export class GalaxyScene {
     }
   }
 
+  _disposeSprites() {
+    if (!Array.isArray(this.sprites) || !this.sprites.length) {
+      this.sprites = [];
+      return;
+    }
+
+    const sprites = this.sprites;
+    this.sprites = [];
+    for (const sprite of sprites) {
+      this._disposeSprite(sprite);
+    }
+  }
+
+  _disposeSprite(sprite) {
+    if (!sprite) return;
+
+    GalaxyScene._disposeMaterial(sprite.material);
+    if (this.scene && typeof this.scene.remove === 'function') {
+      try {
+        this.scene.remove(sprite);
+      } catch (_) {
+        // Best-effort cleanup; scene.clear() below is still safe to attempt.
+      }
+    }
+  }
+
   _clearScene() {
     if (!this.scene || typeof this.scene.clear !== 'function') return;
     try {
@@ -528,12 +657,38 @@ export class GalaxyScene {
     }
   }
 
+  static _disposeTexture(texture) {
+    if (Array.isArray(texture)) {
+      for (const item of texture) {
+        GalaxyScene._disposeTexture(item);
+      }
+      return;
+    }
+
+    if (texture && typeof texture.dispose === 'function') {
+      try {
+        texture.dispose();
+      } catch (_) {
+        // Best-effort cleanup; disable() must not throw.
+      }
+    }
+  }
+
   static _disposeMaterial(material) {
     if (Array.isArray(material)) {
       for (const item of material) {
         GalaxyScene._disposeMaterial(item);
       }
       return;
+    }
+
+    if (material && material.map) {
+      GalaxyScene._disposeTexture(material.map);
+      try {
+        material.map = null;
+      } catch (_) {
+        // Best-effort cleanup; material may not allow assignment.
+      }
     }
 
     if (material && typeof material.dispose === 'function') {
