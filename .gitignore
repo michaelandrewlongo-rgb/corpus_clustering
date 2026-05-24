@@ -1,0 +1,40 @@
+# Build artifacts (large, regenerable)
+data/
+reports/full/*.npy
+reports/full/*.json
+reports/full/*.md
+reports/full/cluster_map.html
+reports/full/density_bg.png
+reports/full/viz3d/*.bin
+reports/full/viz3d/*.npy
+reports/full/viz3d/manifest.json
+reports/full/viz3d/build.log
+
+# Older/exploratory work (not part of this commit)
+salvage/
+docs/
+agentic-nir-architecture.html
+engineering_fix_plan.md
+risk_report.md
+experiments/
+
+# Runtime + cache
+logs/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Other scripts not part of viz3d (will commit later if needed)
+scripts/build_cluster_map.py
+scripts/build_cluster_viz.py
+scripts/build_final_report.py
+scripts/build_publication_artifact.py
+scripts/build_publication_dataset.py
+scripts/cluster_noise_rescue.py
+scripts/cluster_noise_subset.py
+scripts/refine_clusters.py
+scripts/run_clustering.py
+scripts/run_extraction.py
+scripts/triage_noise.py
+extract.py

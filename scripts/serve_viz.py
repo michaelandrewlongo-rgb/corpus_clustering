@@ -1,0 +1,282 @@
+"""Local Flask server for the 3D cluster visualization.
+
+Run: python scripts/serve_viz.py [--port 8765]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, send_file, send_from_directory, request
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import db  # type: ignore
+import numpy as np
+
+VIZ_DIR = ROOT / "reports" / "full" / "viz3d"
+CLUSTERS_JSON = ROOT / "reports" / "full" / "cluster_index.json"
+IDS_NPY = ROOT / "data" / "full" / "ids.npy"
+CENTROIDS_768D_NPY = ROOT / "reports" / "full" / "cluster_centroids_768d.npy"
+LOCATE_MODEL_ID = "pritamdeka/S-PubMedBert-MS-MARCO"
+
+
+def _require_frontend() -> None:
+    for name in ("index.html", "viz.js"):
+        if not (VIZ_DIR / name).exists():
+            raise RuntimeError(
+                f"Missing frontend asset: {VIZ_DIR/name}. "
+                f"Run scripts/build_umap3d.py first, then commit index.html + viz.js."
+            )
+
+
+def _validate_manifest() -> dict:
+    manifest_path = VIZ_DIR / "manifest.json"
+    if not manifest_path.exists():
+        raise RuntimeError(f"Missing manifest: {manifest_path}. Run scripts/build_umap3d.py.")
+    manifest = json.loads(manifest_path.read_text())
+    pts = VIZ_DIR / "points.bin"
+    if pts.stat().st_size != manifest["n_points"] * manifest["row_bytes"]:
+        raise RuntimeError(
+            f"points.bin size mismatch: got {pts.stat().st_size}, "
+            f"manifest says {manifest['n_points'] * manifest['row_bytes']}"
+        )
+    return manifest
+
+
+def _validate_db() -> None:
+    with db.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        assert cur.fetchone() == (1,)
+
+
+@lru_cache(maxsize=2000)
+def _fetch_paper(pid: str) -> dict | None:
+    with db.connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, title, abstract, NULL::text AS doi, pub_year, journal_id, primary_domain "
+            "FROM works WHERE id = %s",
+            (pid,),
+        )
+        row = cur.fetchone()
+        cur.close()
+        if not row:
+            return None
+        return {
+            "id": row[0], "title": row[1], "abstract": row[2], "doi": row[3],
+            "year": row[4], "journal": row[5], "primary_domain": row[6],
+        }
+
+
+def _search_titles(query: str, limit: int = 15) -> list[dict]:
+    q = query.strip()
+    if not q:
+        return []
+    with db.connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, title, 0 AS cluster_id FROM works "
+            "WHERE title ILIKE %s LIMIT %s",
+            (f"%{q}%", limit),
+        )
+        rows = cur.fetchall()
+        cur.close()
+        return [{"id": r[0], "title": r[1], "cluster_id": r[2]} for r in rows]
+
+
+def make_app() -> Flask:
+    app = Flask(__name__)
+
+    @app.route("/")
+    def index():
+        return send_from_directory(VIZ_DIR, "index.html")
+
+    @app.route("/viz.js")
+    def vizjs():
+        return send_from_directory(VIZ_DIR, "viz.js")
+
+    @app.route("/points.bin")
+    def points_bin():
+        path = VIZ_DIR / "points.bin"
+        if not path.exists():
+            abort(503, "points.bin missing — run scripts/build_umap3d.py")
+        return send_file(path, mimetype="application/octet-stream", conditional=True)
+
+    @app.route("/clusters.json")
+    def clusters_json():
+        if not CLUSTERS_JSON.exists():
+            abort(503, "cluster_index.json missing")
+        return send_file(CLUSTERS_JSON, mimetype="application/json", conditional=True)
+
+    @app.route("/paper/<pid>")
+    def paper(pid: str):
+        try:
+            data = _fetch_paper(pid)
+        except Exception as exc:
+            return jsonify({"error": "db_offline", "detail": str(exc)}), 503
+        if data is None:
+            abort(404)
+        return jsonify(data)
+
+    @app.route("/search")
+    def search():
+        q = request.args.get("q", "")
+        limit = int(request.args.get("limit", 15))
+        try:
+            results = _search_titles(q, limit=limit)
+        except Exception as exc:
+            return jsonify({"error": "db_offline", "detail": str(exc)}), 503
+        return jsonify(results)
+
+    import numpy as np
+    _ids_cache = {"arr": None}
+
+    def _load_ids():
+        if _ids_cache["arr"] is None:
+            _ids_cache["arr"] = np.load(IDS_NPY, allow_pickle=True)
+        return _ids_cache["arr"]
+
+    @app.route("/paper_at_index/<int:idx>")
+    def paper_at_index(idx: int):
+        try:
+            ids = _load_ids()
+        except FileNotFoundError:
+            abort(503, "ids.npy missing")
+        if idx < 0 or idx >= len(ids):
+            abort(404)
+        pid = str(ids[idx])
+        data = _fetch_paper(pid)
+        if data is None:
+            abort(404)
+        return jsonify(data)
+
+    # --- /locate state (lazy-loaded model + centroids + threshold) ---
+    _locate_state = {"model": None, "centroids": None, "norms": None,
+                     "cluster_ids": None, "clusters": None, "off_substrate_threshold": None}
+
+    def _load_centroids():
+        if _locate_state["centroids"] is None:
+            cents = np.load(CENTROIDS_768D_NPY).astype(np.float32)
+            _locate_state["centroids"] = cents
+            _locate_state["norms"] = np.linalg.norm(cents, axis=1)
+            # cluster_id_order comes from cluster_index.json meta
+            ci = json.loads(CLUSTERS_JSON.read_text())
+            _locate_state["clusters"] = ci["clusters"]
+            _locate_state["cluster_ids"] = ci["meta"].get("cluster_id_order")
+            if _locate_state["cluster_ids"] is None:
+                # Fall back to numeric sort of cluster keys (matches build_cluster_viz.py order)
+                _locate_state["cluster_ids"] = sorted(int(k) for k in ci["clusters"].keys())
+            # Empirical threshold: sample paper embeddings, find their nearest-centroid cosine,
+            # use 5th percentile as the boundary. Computed once.
+            sample_n = 500
+            try:
+                from db import connect as _db_connect
+                with _db_connect() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT embedding_biobert FROM works WHERE embedding_biobert IS NOT NULL "
+                        "ORDER BY id LIMIT %s", (sample_n,)
+                    )
+                    rows = cur.fetchall()
+                    cur.close()
+                sample = np.array([np.asarray(r[0], dtype=np.float32) for r in rows])
+                sample_norms = np.linalg.norm(sample, axis=1, keepdims=True)
+                sample_normed = sample / np.clip(sample_norms, 1e-8, None)
+                cents_normed = cents / np.clip(_locate_state["norms"][:, None], 1e-8, None)
+                sims = sample_normed @ cents_normed.T  # (sample_n, K)
+                best = sims.max(axis=1)
+                # Calibration note: 5th-percentile of paper->centroid cosine is ~0.946.
+                # But QUERIES (short strings) embed lower than full abstracts, so that
+                # threshold over-rejects on-topic queries. Empirically a 0.06-0.10 gap
+                # exists between query cosines and paper cosines. We subtract a margin.
+                paper_floor = float(np.percentile(best, 5))
+                _locate_state["off_substrate_threshold"] = max(0.85, paper_floor - 0.08)
+            except Exception:
+                _locate_state["off_substrate_threshold"] = 0.85  # heuristic fallback
+        return _locate_state
+
+    def _get_locate_model():
+        if _locate_state["model"] is None:
+            from sentence_transformers import SentenceTransformer
+            _locate_state["model"] = SentenceTransformer(LOCATE_MODEL_ID)
+        return _locate_state["model"]
+
+    @app.route("/locate")
+    def locate():
+        q = request.args.get("q", "").strip()
+        k = int(request.args.get("k", 3))
+        if not q:
+            return jsonify({"error": "missing q"}), 400
+        try:
+            model = _get_locate_model()
+            state = _load_centroids()
+        except Exception as exc:
+            return jsonify({"error": "locate_unavailable", "detail": str(exc)}), 503
+
+        q_vec = model.encode(q, normalize_embeddings=False).astype(np.float32)
+        q_norm = float(np.linalg.norm(q_vec))
+        cents = state["centroids"]
+        cnorms = state["norms"]
+        sims = (cents @ q_vec) / (cnorms * max(q_norm, 1e-8))  # (K,)
+
+        order = np.argsort(-sims)[:max(k, 1)]
+        top = []
+        for rank, idx in enumerate(order):
+            cid = state["cluster_ids"][idx]
+            entry = state["clusters"].get(str(cid), {})
+            top.append({
+                "rank": rank + 1,
+                "cluster_id": int(cid),
+                "cosine": float(sims[idx]),
+                "primary_domain": entry.get("primary_domain"),
+                "size": entry.get("size"),
+                "pct_of_corpus": entry.get("pct_of_corpus"),
+                "terms": entry.get("terms", [])[:8],
+                "parent_top_level_id": entry.get("parent_top_level_id"),
+                "is_subcluster": entry.get("is_subcluster", False),
+            })
+        best = top[0]["cosine"]
+        # 3-band confidence (heuristic; calibrated on a handful of test queries):
+        #   high   (>=0.91): query lands cleanly in a coherent cluster
+        #   medium (0.86-0.91): semantic neighborhood plausible but not tight
+        #   low    (<0.86): query is far from any cluster centroid; likely off-substrate
+        if best >= 0.91:
+            confidence = "high"
+        elif best >= 0.86:
+            confidence = "medium"
+        else:
+            confidence = "low"
+        return jsonify({
+            "query": q,
+            "model": LOCATE_MODEL_ID,
+            "confidence": confidence,
+            "best_cosine": best,
+            "threshold_note": "high>=0.91, medium>=0.86, low<0.86 (heuristic; cosine alone can mislead for semantically adjacent off-topic queries — see rank-2/3 spread)",
+            "top": top,
+        })
+
+    return app
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", type=str, default="127.0.0.1")
+    args = ap.parse_args()
+
+    _require_frontend()
+    _validate_manifest()
+    _validate_db()
+    print(f"[serve_viz] manifest + DB OK; listening on http://{args.host}:{args.port}")
+    app = make_app()
+    app.run(host=args.host, port=args.port, debug=False)
+
+
+if __name__ == "__main__":
+    main()
