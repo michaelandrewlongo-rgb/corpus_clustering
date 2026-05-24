@@ -8,6 +8,42 @@ import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.m
 const STAR_COUNT = 20000;
 const STAR_RADIUS = 800;
 const DEFAULT_VIEW_STATE = { target: [0, 0, 0], zoom: 4, rotationX: 20, rotationOrbit: 0 };
+const NEBULA_DOMAIN_COLOR = Object.freeze({
+  cerebrovascular:     [0.12, 0.47, 0.71],
+  tumor_skull_base:    [0.58, 0.40, 0.74],
+  spine:               [0.17, 0.63, 0.17],
+  trauma_general:      [0.84, 0.15, 0.16],
+  functional_epilepsy: [1.00, 0.50, 0.05],
+  peripheral_nerve:    [0.55, 0.34, 0.29],
+  pediatrics:          [0.89, 0.47, 0.76],
+  neurocritical_care:  [0.09, 0.75, 0.81],
+  '(other)':           [0.50, 0.50, 0.50],
+});
+const NEBULA_VERTEX_SHADER = `
+  varying vec3 vViewOffset;
+
+  void main() {
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    vec4 mvCenter = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+    vViewOffset = mvPosition.xyz - mvCenter.xyz;
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+const NEBULA_FRAGMENT_SHADER = `
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  uniform float uRadius;
+  varying vec3 vViewOffset;
+
+  void main() {
+    float radial = clamp(length(vViewOffset.xy) / max(uRadius, 0.0001), 0.0, 1.0);
+    float core = pow(1.0 - smoothstep(0.0, 1.0, radial), 1.8);
+    float shell = smoothstep(0.18, 0.72, radial) * (1.0 - smoothstep(0.72, 1.0, radial));
+    float alpha = (core * 0.45 + shell * 0.55) * uOpacity;
+    if (alpha <= 0.001) discard;
+    gl_FragColor = vec4(uColor, alpha);
+  }
+`;
 
 export class GalaxyScene {
   constructor(options) {
@@ -15,10 +51,12 @@ export class GalaxyScene {
     this.error = null;
     this.canvas = null;
     this.cameraCtrl = null;
+    this.clusterIndex = null;
     this.renderer = null;
     this.scene = null;
     this.tCamera = null;
     this.starfield = null;
+    this.nebulae = [];
     this._hasSize = false;
     this._disposed = false;
     this._resizeObserver = null;
@@ -29,16 +67,17 @@ export class GalaxyScene {
     this._boundViewState = () => this._safeCall(() => this._syncCamera(), 'camera sync');
 
     try {
-      const { canvas, camera } = options || {};
+      const { canvas, camera, clusterIndex } = options || {};
       this.canvas = canvas || null;
       this.cameraCtrl = camera || null;
-      this._initialize();
+      this.clusterIndex = clusterIndex || null;
+      this._initialize(this.clusterIndex);
     } catch (error) {
       this._fail(GalaxyScene._withContext('initialization', error));
     }
   }
 
-  _initialize() {
+  _initialize(clusterIndex) {
     GalaxyScene._validateCanvas(this.canvas);
     GalaxyScene._validateCamera(this.cameraCtrl);
 
@@ -51,6 +90,9 @@ export class GalaxyScene {
     this.scene = new THREE.Scene();
     this.tCamera = new THREE.PerspectiveCamera(50, 1, 0.1, 5000);
     this._addStarfield();
+    if (clusterIndex) {
+      this._addNebulaShells(clusterIndex);
+    }
     this._installResizeHandlers();
     this._installCameraHandler();
     this._resize();
@@ -105,6 +147,27 @@ export class GalaxyScene {
     return numeric;
   }
 
+  static _toFiniteVector3(value) {
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    const numeric = value.map(item => {
+      if (typeof item === 'number') return item;
+      if (typeof item === 'string' && item.trim() !== '') return Number(item);
+      return NaN;
+    });
+    return numeric.every(Number.isFinite) ? numeric : null;
+  }
+
+  static _nebulaRadius(cluster) {
+    const size = Number(cluster && cluster.size);
+    const scaled = Number.isFinite(size) && size > 0 ? Math.sqrt(size) / 8 : 4;
+    const radius = Math.max(4, Math.min(20, scaled));
+    return Number.isFinite(radius) ? radius : 4;
+  }
+
+  static _nebulaColor(domain) {
+    return NEBULA_DOMAIN_COLOR[domain] || NEBULA_DOMAIN_COLOR['(other)'];
+  }
+
   static _devicePixelRatio() {
     const ratio = typeof window === 'undefined' ? 1 : Number(window.devicePixelRatio);
     return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
@@ -121,6 +184,19 @@ export class GalaxyScene {
       wrapped.stack = `${wrapped.stack}\nCaused by: ${cause.stack}`;
     }
     return wrapped;
+  }
+
+  static _warn(message, error) {
+    if (typeof console === 'undefined' || typeof console.warn !== 'function') return;
+    try {
+      if (error) {
+        console.warn(message, error);
+      } else {
+        console.warn(message);
+      }
+    } catch (_) {
+      // Best-effort diagnostics only; logging must not disable the scene.
+    }
   }
 
   _safeCall(fn, label) {
@@ -182,6 +258,78 @@ export class GalaxyScene {
       });
       this.starfield = new THREE.Points(geo, mat);
       this.scene.add(this.starfield);
+    } catch (error) {
+      GalaxyScene._disposeGeometry(geo);
+      GalaxyScene._disposeMaterial(mat);
+      throw error;
+    }
+  }
+
+  _addNebulaShells(clusterIndex) {
+    if (!this.scene || !clusterIndex) return;
+
+    try {
+      if (typeof clusterIndex.topLevelIds !== 'function' || typeof clusterIndex.byId !== 'function') {
+        GalaxyScene._warn('GalaxyScene nebula shells skipped: clusterIndex must expose topLevelIds() and byId().');
+        return;
+      }
+
+      let topLevelIds = null;
+      try {
+        topLevelIds = clusterIndex.topLevelIds();
+      } catch (error) {
+        GalaxyScene._warn('GalaxyScene nebula shells skipped: clusterIndex.topLevelIds() failed.', error);
+        return;
+      }
+
+      if (!Array.isArray(topLevelIds)) {
+        GalaxyScene._warn('GalaxyScene nebula shells skipped: clusterIndex.topLevelIds() did not return an array.');
+        return;
+      }
+
+      for (const cid of topLevelIds) {
+        let mesh = null;
+        try {
+          const cluster = clusterIndex.byId(cid);
+          const centroid = GalaxyScene._toFiniteVector3(cluster && cluster.centroid_3d);
+          if (!centroid) continue;
+
+          const radius = GalaxyScene._nebulaRadius(cluster);
+          const color = GalaxyScene._nebulaColor(cluster && cluster.primary_domain);
+          mesh = this._createNebulaShell(centroid, radius, color);
+          this.scene.add(mesh);
+          this.nebulae.push(mesh);
+        } catch (error) {
+          this._disposeNebulaMesh(mesh);
+          GalaxyScene._warn(`GalaxyScene nebula shell skipped for cluster ${String(cid)}.`, error);
+        }
+      }
+    } catch (error) {
+      GalaxyScene._warn('GalaxyScene nebula shells skipped after an unexpected error.', error);
+    }
+  }
+
+  _createNebulaShell(centroid, radius, color) {
+    let geo = null;
+    let mat = null;
+    try {
+      geo = new THREE.SphereGeometry(radius, 24, 16);
+      mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color(color[0], color[1], color[2]) },
+          uOpacity: { value: 0.22 },
+          uRadius: { value: radius },
+        },
+        vertexShader: NEBULA_VERTEX_SHADER,
+        fragmentShader: NEBULA_FRAGMENT_SHADER,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(centroid[0], centroid[1], centroid[2]);
+      return mesh;
     } catch (error) {
       GalaxyScene._disposeGeometry(geo);
       GalaxyScene._disposeMaterial(mat);
@@ -251,6 +399,7 @@ export class GalaxyScene {
       () => this._removeResizeHandlers(),
       () => this._removeCameraHandler(),
       () => this._disposeStarfield(),
+      () => this._disposeNebulae(),
       () => this._clearScene(),
       () => this._disposeRenderer(),
     ];
@@ -314,6 +463,33 @@ export class GalaxyScene {
       }
     }
     this.starfield = null;
+  }
+
+  _disposeNebulae() {
+    if (!Array.isArray(this.nebulae) || !this.nebulae.length) {
+      this.nebulae = [];
+      return;
+    }
+
+    const nebulae = this.nebulae;
+    this.nebulae = [];
+    for (const mesh of nebulae) {
+      this._disposeNebulaMesh(mesh);
+    }
+  }
+
+  _disposeNebulaMesh(mesh) {
+    if (!mesh) return;
+
+    GalaxyScene._disposeGeometry(mesh.geometry);
+    GalaxyScene._disposeMaterial(mesh.material);
+    if (this.scene && typeof this.scene.remove === 'function') {
+      try {
+        this.scene.remove(mesh);
+      } catch (_) {
+        // Best-effort cleanup; scene.clear() below is still safe to attempt.
+      }
+    }
   }
 
   _clearScene() {
