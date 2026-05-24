@@ -105,3 +105,16 @@ def fake_ids_npy(tmp_path):
     p = tmp_path / "ids.npy"
     np.save(p, ids, allow_pickle=True)
     return p
+
+
+@pytest.fixture
+def fake_centroids_768d(tmp_path):
+    """3 fake 768d centroids; by cosine cluster 0 and 1 are close, 2 is orthogonal."""
+    import numpy as np
+    arr = np.zeros((3, 768), dtype=np.float32)
+    arr[0, 0] = 1.0
+    arr[1, 0] = 0.9; arr[1, 1] = 0.1
+    arr[2, 100] = 1.0
+    p = tmp_path / "cluster_centroids_768d.npy"
+    np.save(p, arr)
+    return p

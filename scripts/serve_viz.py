@@ -203,6 +203,43 @@ def make_app() -> Flask:
                 _locate_state["off_substrate_threshold"] = 0.85  # heuristic fallback
         return _locate_state
 
+    @app.route("/neighbors/cluster/<int:cid>")
+    def neighbors_cluster(cid: int):
+        try:
+            k = max(1, int(request.args.get("k", 8)))
+        except ValueError:
+            return jsonify({"error": "bad_k"}), 400
+        try:
+            state = _load_centroids()
+        except FileNotFoundError as exc:
+            return jsonify({"error": "centroids_missing", "detail": str(exc)}), 503
+        cids = state["cluster_ids"]
+        if cid not in cids:
+            return jsonify({"error": "unknown_cluster", "cluster_id": cid}), 404
+        i = cids.index(cid)
+        cents = state["centroids"]
+        cnorms = state["norms"]
+        q = cents[i]
+        qn = float(cnorms[i]) or 1e-8
+        sims = (cents @ q) / (cnorms * qn)
+        order = np.argsort(-sims)
+        out = []
+        for idx in order:
+            if int(idx) == i:
+                continue
+            other_cid = cids[int(idx)]
+            entry = state["clusters"].get(str(other_cid), {})
+            out.append({
+                "cluster_id": int(other_cid),
+                "name": entry.get("name"),
+                "primary_domain": entry.get("primary_domain"),
+                "size": entry.get("size"),
+                "cosine": float(sims[idx]),
+            })
+            if len(out) >= k:
+                break
+        return jsonify({"query_cluster_id": cid, "neighbors": out})
+
     def _get_locate_model():
         if _locate_state["model"] is None:
             from sentence_transformers import SentenceTransformer

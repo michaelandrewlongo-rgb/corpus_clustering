@@ -111,3 +111,32 @@ def test_sector_at_deep_space_flag(client_sector):
 def test_sector_at_bad_coords_400(client_sector):
     r = client_sector.get("/sector_at?x=foo&y=1&z=1")
     assert r.status_code == 400
+
+
+@pytest.fixture
+def client_neighbors_cluster(fake_viz3d_dir, fake_clusters_json, fake_centroids_768d, monkeypatch):
+    import serve_viz
+    monkeypatch.setattr(serve_viz, "VIZ_DIR", fake_viz3d_dir)
+    monkeypatch.setattr(serve_viz, "CLUSTERS_JSON", fake_clusters_json)
+    monkeypatch.setattr(serve_viz, "CENTROIDS_768D_NPY", fake_centroids_768d)
+    monkeypatch.setattr(serve_viz, "_require_frontend", lambda: None)
+    app = serve_viz.make_app()
+    app.config["TESTING"] = True
+    return app.test_client()
+
+
+def test_neighbors_cluster_returns_top_k(client_neighbors_cluster):
+    r = client_neighbors_cluster.get("/neighbors/cluster/0?k=2")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["query_cluster_id"] == 0
+    ids = [n["cluster_id"] for n in data["neighbors"]]
+    assert 0 not in ids
+    assert ids[0] == 1
+    assert len(ids) == 2
+
+
+def test_neighbors_cluster_unknown_404(client_neighbors_cluster):
+    r = client_neighbors_cluster.get("/neighbors/cluster/999")
+    assert r.status_code == 404
+    assert r.get_json()["error"] == "unknown_cluster"
