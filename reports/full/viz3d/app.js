@@ -18,10 +18,10 @@ import { NearbyPanel } from './nearby_panel.js';
   let clusterIndex;
   try { clusterIndex = await ClusterIndex.load(); }
   catch (e) {
-    document.body.insertAdjacentHTML(
-      'beforeend',
-      `<div class="boot-error">cluster_index.json failed: ${e.message}</div>`
-    );
+    const banner = document.createElement('div');
+    banner.className = 'boot-error';
+    banner.textContent = `cluster_index.json failed: ${e && e.message ? e.message : 'unknown error'}`;
+    document.body.appendChild(banner);
     return;
   }
 
@@ -38,11 +38,15 @@ import { NearbyPanel } from './nearby_panel.js';
   const deckLayer = new DeckLayer({
     canvas, camera, N, positions, colors, centroidData,
     onPaperClick: async (idx) => {
-      const r = await fetch(`/paper_at_index/${idx}`);
-      if (!r.ok) { hud.showError(`paper load failed: HTTP ${r.status}`); return; }
-      const paper = await r.json();
-      hud.showPaper(paper);
-      nearbyPanel.showPaperNeighbors(paper.id, hud.drawerNeighborsHost());
+      try {
+        const r = await fetch(`/paper_at_index/${idx}`);
+        if (!r.ok) { hud.showError(`paper load failed: HTTP ${r.status}`); return; }
+        const paper = await r.json();
+        hud.showPaper(paper);
+        nearbyPanel.showPaperNeighbors(paper.id, hud.drawerNeighborsHost());
+      } catch (err) {
+        hud.showError('paper load failed: network error');
+      }
     },
     onClusterClick: (cluster) => {
       if (cluster && cluster.centroid_3d) {
@@ -85,12 +89,16 @@ import { NearbyPanel } from './nearby_panel.js';
 
   nearbyPanel.addEventListener('paperneighbor', async (e) => {
     const pid = e.detail.id;
-    const r = await fetch(`/paper/${encodeURIComponent(pid)}`);
-    if (!r.ok) { hud.showError(`paper load failed: HTTP ${r.status}`); return; }
-    const paper = await r.json();
-    hud.showPaper(paper);
-    nearbyPanel.showPaperNeighbors(paper.id, hud.drawerNeighborsHost());
+    try {
+      const r = await fetch(`/paper/${encodeURIComponent(pid)}`);
+      if (!r.ok) { hud.showError(`paper load failed: HTTP ${r.status}`); return; }
+      const paper = await r.json();
+      hud.showPaper(paper);
+      nearbyPanel.showPaperNeighbors(paper.id, hud.drawerNeighborsHost());
+    } catch (err) {
+      hud.showError('paper load failed: network error');
+    }
   });
 
-  nearbyPanel.refreshSector();
+  nearbyPanel.refreshSector().catch(err => console.warn('initial sector refresh failed:', err));
 })();
