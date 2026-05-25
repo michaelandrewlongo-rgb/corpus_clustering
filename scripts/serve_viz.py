@@ -5,7 +5,10 @@ Run: python scripts/serve_viz.py [--port 8765]
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import os
+import struct
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +28,32 @@ CENTROIDS_768D_NPY = ROOT / "reports" / "full" / "cluster_centroids_768d.npy"
 CENTROIDS_3D_NPY = ROOT / "reports" / "full" / "viz3d" / "cluster_centroids_3d.npy"
 DEEP_SPACE_DISTANCE = 6.0  # 3D UMAP units; tune in UAT
 LOCATE_MODEL_ID = "pritamdeka/S-PubMedBert-MS-MARCO"
+MAX_DEMO_QUERY_COUNT = 50
+
+
+class BadQueryParam(ValueError):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.name = name
+
+
+def parse_int_arg(name: str, default: int, min_value: int, max_value: int) -> int:
+    """Parse an integer query arg; absent uses default, above max is clamped."""
+    raw = request.args.get(name)
+    if raw is None:
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise BadQueryParam(name) from None
+    if value < min_value:
+        raise BadQueryParam(name)
+    return min(value, max_value)
+
+
+def bad_int_arg_response(exc: BadQueryParam):
+    return jsonify({"error": f"bad_{exc.name}"}), 400
 
 
 def _require_frontend() -> None:
@@ -55,6 +84,360 @@ def _validate_db() -> None:
         cur = conn.cursor()
         cur.execute("SELECT 1")
         assert cur.fetchone() == (1,)
+
+
+def _health_result(status: str, *, required: bool, detail=None) -> dict:
+    result = {"status": status, "required": required}
+    if detail is not None:
+        result["detail"] = detail
+    return result
+
+
+def _health_ok(detail=None, *, required: bool = True) -> dict:
+    return _health_result("ok", required=required, detail=detail)
+
+
+def _health_fail(detail=None, *, required: bool = True) -> dict:
+    return _health_result("fail", required=required, detail=detail)
+
+
+def _as_plain_int(value) -> int | None:
+    return value if type(value) is int else None
+
+
+def _check_frontend_index() -> dict:
+    path = VIZ_DIR / "index.html"
+    try:
+        if not path.is_file():
+            return _health_fail({"path": str(path), "error": "missing"})
+        return _health_ok({"path": str(path), "size_bytes": path.stat().st_size})
+    except Exception as exc:
+        return _health_fail({"path": str(path), "error": str(exc)})
+
+
+def _check_manifest_points() -> dict:
+    manifest_path = VIZ_DIR / "manifest.json"
+    points_path = VIZ_DIR / "points.bin"
+    try:
+        if not manifest_path.is_file():
+            return _health_fail({"path": str(manifest_path), "error": "missing"})
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, dict):
+            return _health_fail({"path": str(manifest_path), "error": "not an object"})
+        n_points = _as_plain_int(manifest.get("n_points"))
+        row_bytes = _as_plain_int(manifest.get("row_bytes"))
+        if n_points is None or n_points < 0:
+            return _health_fail({"path": str(manifest_path), "error": "bad n_points"})
+        if row_bytes is None or row_bytes <= 0:
+            return _health_fail({"path": str(manifest_path), "error": "bad row_bytes"})
+        if not points_path.is_file():
+            return _health_fail({"path": str(points_path), "error": "missing"})
+        actual_size = points_path.stat().st_size
+        expected_size = n_points * row_bytes
+        if actual_size != expected_size:
+            return _health_fail({
+                "path": str(points_path),
+                "error": "size_mismatch",
+                "actual_size_bytes": actual_size,
+                "expected_size_bytes": expected_size,
+            })
+        return _health_ok({
+            "manifest_path": str(manifest_path),
+            "points_path": str(points_path),
+            "n_points": n_points,
+            "row_bytes": row_bytes,
+            "points_size_bytes": actual_size,
+        })
+    except Exception as exc:
+        return _health_fail({"path": str(manifest_path), "error": str(exc)})
+
+
+def _read_npy_header_dims(path: Path) -> tuple[int, ...] | None:
+    """Parse an NPY file header to extract shape without loading the array.
+
+    Reads only the magic + version + header bytes, then uses ast.literal_eval
+    to parse the Python dict literal.  Returns the shape tuple, or None if the
+    file is not a valid NPY file.
+    """
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(6)
+            if magic != b"\x93NUMPY":
+                return None
+            major, minor = struct.unpack("BB", fh.read(2))
+            if major == 1:
+                header_len, = struct.unpack("<H", fh.read(2))
+            elif major in (2, 3):
+                header_len, = struct.unpack("<I", fh.read(4))
+            else:
+                return None
+            header_raw = fh.read(header_len)
+            header = ast.literal_eval(header_raw.decode("ascii", errors="replace"))
+        if not isinstance(header, dict) or "shape" not in header:
+            return None
+        return tuple(header["shape"])
+    except Exception:
+        return None
+
+
+def _check_ids_npy() -> dict:
+    path = IDS_NPY
+    try:
+        if not path.is_file():
+            return _health_fail({"path": str(path), "error": "missing"})
+        shape_tuple = _read_npy_header_dims(path)
+        if shape_tuple is None:
+            return _health_fail({"path": str(path), "error": "not_valid_npy"})
+        shape = list(shape_tuple)
+        if len(shape) != 1 or shape[0] <= 0:
+            return _health_fail({"path": str(path), "error": "bad_shape", "shape": shape})
+        return _health_ok({"path": str(path), "shape": shape})
+    except Exception as exc:
+        return _health_fail({"path": str(path), "error": str(exc)})
+
+
+def _check_cluster_index() -> dict:
+    path = CLUSTERS_JSON
+    try:
+        if not path.is_file():
+            return _health_fail({"path": str(path), "error": "missing"})
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            return _health_fail({"path": str(path), "error": "not an object"})
+        meta = data.get("meta")
+        clusters = data.get("clusters")
+        if not isinstance(meta, dict):
+            return _health_fail({"path": str(path), "error": "missing meta"})
+        n_clusters = _as_plain_int(meta.get("n_clusters"))
+        if n_clusters is None or n_clusters <= 0:
+            return _health_fail({"path": str(path), "error": "bad n_clusters"})
+        if not isinstance(clusters, dict) or not clusters:
+            return _health_fail({"path": str(path), "error": "clusters missing or empty"})
+        if len(clusters) != n_clusters:
+            return _health_fail({
+                "path": str(path),
+                "error": "cluster_count_mismatch",
+                "n_clusters": n_clusters,
+                "clusters_mapping_count": len(clusters),
+            })
+        for key, entry in clusters.items():
+            if not isinstance(entry, dict):
+                return _health_fail({"path": str(path), "error": "bad cluster entry", "cluster_key": str(key)})
+            cluster_id = _as_plain_int(entry.get("cluster_id"))
+            size = _as_plain_int(entry.get("size"))
+            primary_domain = entry.get("primary_domain")
+            terms = entry.get("terms")
+            if cluster_id is None or str(cluster_id) != str(key):
+                return _health_fail({"path": str(path), "error": "bad cluster_id", "cluster_key": str(key)})
+            if size is None or size < 0:
+                return _health_fail({"path": str(path), "error": "bad size", "cluster_key": str(key)})
+            if not isinstance(primary_domain, str) or not primary_domain:
+                return _health_fail({"path": str(path), "error": "bad primary_domain", "cluster_key": str(key)})
+            if not isinstance(terms, list):
+                return _health_fail({"path": str(path), "error": "bad terms", "cluster_key": str(key)})
+        return _health_ok({"path": str(path), "n_clusters": n_clusters})
+    except Exception as exc:
+        return _health_fail({"path": str(path), "error": str(exc)})
+
+
+def _check_artifact_consistency() -> dict:
+    """Cross-validate artifact counts across manifest, ids.npy, cluster_index, and centroids."""
+    try:
+        manifest_path = VIZ_DIR / "manifest.json"
+        if not manifest_path.is_file():
+            return _health_fail({"error": "manifest missing"})
+        manifest = json.loads(manifest_path.read_text())
+        n_points = _as_plain_int(manifest.get("n_points"))
+        n_clusters_manifest = _as_plain_int(manifest.get("n_clusters"))
+        if n_points is None or n_clusters_manifest is None:
+            return _health_fail({"error": "manifest missing n_points or n_clusters"})
+
+        ids_shape = _read_npy_header_dims(IDS_NPY)
+        ids_count = ids_shape[0] if ids_shape and len(ids_shape) == 1 else None
+
+        ci_path = CLUSTERS_JSON
+        if not ci_path.is_file():
+            return _health_fail({"error": "cluster_index.json missing"})
+        ci = json.loads(ci_path.read_text())
+        ci_meta = ci.get("meta", {}) if isinstance(ci, dict) else {}
+        ci_n_papers = _as_plain_int(ci_meta.get("n_papers"))
+        ci_n_clusters = _as_plain_int(ci_meta.get("n_clusters"))
+        clusters_dict = ci.get("clusters", {}) if isinstance(ci, dict) else {}
+
+        cents_768d_shape = _read_npy_header_dims(CENTROIDS_768D_NPY)
+        cents_768d_rows = cents_768d_shape[0] if cents_768d_shape and len(cents_768d_shape) == 2 else None
+
+        cents_3d_shape = _read_npy_header_dims(CENTROIDS_3D_NPY)
+        cents_3d_rows = cents_3d_shape[0] if cents_3d_shape and len(cents_3d_shape) == 2 else None
+
+        errors: list[str] = []
+        if ids_count is not None and ids_count != n_points:
+            errors.append(f"manifest.n_points={n_points} != len(ids.npy)={ids_count}")
+        if ci_n_papers is not None and ci_n_papers != n_points:
+            errors.append(f"manifest.n_points={n_points} != cluster_index.meta.n_papers={ci_n_papers}")
+        if ci_n_clusters is not None and ci_n_clusters != n_clusters_manifest:
+            errors.append(
+                f"manifest.n_clusters={n_clusters_manifest} "
+                f"!= cluster_index.meta.n_clusters={ci_n_clusters}"
+            )
+        if ci_n_clusters is not None and len(clusters_dict) != ci_n_clusters:
+            errors.append(
+                f"cluster_index.meta.n_clusters={ci_n_clusters} "
+                f"!= len(clusters)={len(clusters_dict)}"
+            )
+        if cents_768d_rows is not None and ci_n_clusters is not None and cents_768d_rows != ci_n_clusters:
+            errors.append(f"centroids_768d rows={cents_768d_rows} != n_clusters={ci_n_clusters}")
+        if cents_3d_rows is not None and ci_n_clusters is not None and cents_3d_rows != ci_n_clusters:
+            errors.append(f"centroids_3d rows={cents_3d_rows} != n_clusters={ci_n_clusters}")
+
+        if errors:
+            return _health_fail({"error": "; ".join(errors)})
+
+        return _health_ok({
+            "n_points": n_points,
+            "n_clusters": n_clusters_manifest,
+            "ids_count": ids_count,
+            "ci_n_papers": ci_n_papers,
+        })
+    except Exception as exc:
+        return _health_fail({"error": str(exc)})
+
+
+def _check_npy_matrix(path: Path, *, expected_last_dim: int) -> dict:
+    try:
+        if not path.is_file():
+            return _health_fail({"path": str(path), "error": "missing"})
+        arr = np.load(path, allow_pickle=False, mmap_mode="r")
+        shape = [int(dim) for dim in arr.shape]
+        if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] != expected_last_dim:
+            return _health_fail({
+                "path": str(path),
+                "error": "bad_shape",
+                "shape": shape,
+                "expected_last_dim": expected_last_dim,
+            })
+        return _health_ok({"path": str(path), "shape": shape, "dtype": str(arr.dtype)})
+    except Exception as exc:
+        return _health_fail({"path": str(path), "error": str(exc)})
+
+
+def _check_db() -> dict:
+    try:
+        with db.connect() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT 1")
+                row = cur.fetchone()
+            finally:
+                cur.close()
+        if row != (1,):
+            return _health_fail({"error": "unexpected SELECT 1 result", "row": repr(row)})
+        return _health_ok({"query": "SELECT 1"})
+    except Exception as exc:
+        return _health_fail({"error": str(exc)})
+
+
+def _check_db_schema() -> dict:
+    """Probe that the works table has the columns the demo queries."""
+    try:
+        with db.connect() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT id, title, abstract, primary_domain, "
+                    "pub_year, journal_id, embedding_biobert "
+                    "FROM works LIMIT 1"
+                )
+                cur.fetchone()
+            finally:
+                cur.close()
+        return _health_ok({
+            "schema": "works: id, title, abstract, primary_domain, pub_year, journal_id, embedding_biobert",
+        })
+    except Exception as exc:
+        return _health_fail({"error": str(exc)})
+
+
+def _check_locate_model_cache() -> dict:
+    """Report local cache hints without importing sentence_transformers or downloading."""
+    try:
+        model_cache_name = LOCATE_MODEL_ID.replace("/", "_")
+        hf_model_cache_name = "models--" + LOCATE_MODEL_ID.replace("/", "--")
+        candidates: list[Path] = []
+        if os.environ.get("SENTENCE_TRANSFORMERS_HOME"):
+            candidates.append(Path(os.environ["SENTENCE_TRANSFORMERS_HOME"]) / model_cache_name)
+        if os.environ.get("HF_HOME"):
+            candidates.append(Path(os.environ["HF_HOME"]) / "hub" / hf_model_cache_name)
+        if os.environ.get("TRANSFORMERS_CACHE"):
+            candidates.append(Path(os.environ["TRANSFORMERS_CACHE"]) / hf_model_cache_name)
+        home = Path.home()
+        candidates.extend([
+            home / ".cache" / "huggingface" / "hub" / hf_model_cache_name,
+            home / ".cache" / "torch" / "sentence_transformers" / model_cache_name,
+        ])
+        existing = [str(path) for path in candidates if path.exists()]
+        if existing:
+            return _health_result(
+                "cached",
+                required=False,
+                detail={"model": LOCATE_MODEL_ID, "paths": existing},
+            )
+        return _health_result(
+            "not_cached",
+            required=False,
+            detail={
+                "model": LOCATE_MODEL_ID,
+                "checked_paths": [str(path) for path in candidates],
+            },
+        )
+    except Exception as exc:
+        return _health_result("unknown", required=False, detail={"error": str(exc)})
+
+
+def build_health_report() -> tuple[dict, int]:
+    checks = {
+        "frontend_index": _check_frontend_index(),
+        "manifest_points": _check_manifest_points(),
+        "ids_npy": _check_ids_npy(),
+        "cluster_index": _check_cluster_index(),
+        "artifact_consistency": _check_artifact_consistency(),
+        "centroids_3d": _check_npy_matrix(CENTROIDS_3D_NPY, expected_last_dim=3),
+        "centroids_768d": _check_npy_matrix(CENTROIDS_768D_NPY, expected_last_dim=768),
+        "db": _check_db(),
+        "db_schema": _check_db_schema(),
+        "locate_model_cache": _check_locate_model_cache(),
+    }
+    degraded = any(
+        result.get("required", True) and result.get("status") != "ok"
+        for result in checks.values()
+    )
+    status = "degraded" if degraded else "ok"
+    return {"status": status, "checks": checks}, 503 if degraded else 200
+
+
+def _run_startup_validation(*, allow_degraded_startup: bool = False) -> None:
+    """Validate startup conditions.
+
+    In strict mode (default), raises on any missing prerequisite.
+    In degraded mode, logs a health report but never raises — Flask starts
+    so /healthz can report the failures.
+    """
+    if allow_degraded_startup:
+        report, code = build_health_report()
+        status = report["status"]
+        if status != "ok":
+            print(f"[serve_viz] WARNING: degraded startup — healthz status={status}")
+            for name, check in report["checks"].items():
+                if check.get("required") and check.get("status") != "ok":
+                    detail = check.get("detail", "")
+                    print(f"[serve_viz]   {name}: {check['status']}  {detail!r}")
+            print("[serve_viz] degraded startup allowed; listening (some features unavailable)")
+        else:
+            print("[serve_viz] allow-degraded-startup set but all checks pass; starting normally")
+    else:
+        _require_frontend()
+        _validate_manifest()
+        _validate_db()
 
 
 @lru_cache(maxsize=2000)
@@ -95,6 +478,11 @@ def _search_titles(query: str, limit: int = 15) -> list[dict]:
 def make_app() -> Flask:
     app = Flask(__name__)
 
+    @app.route("/healthz")
+    def healthz():
+        report, code = build_health_report()
+        return jsonify(report), code
+
     @app.route("/")
     def index():
         return send_from_directory(VIZ_DIR, "index.html")
@@ -125,7 +513,10 @@ def make_app() -> Flask:
     @app.route("/search")
     def search():
         q = request.args.get("q", "")
-        limit = int(request.args.get("limit", 15))
+        try:
+            limit = parse_int_arg("limit", 15, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             results = _search_titles(q, limit=limit)
         except Exception as exc:
@@ -202,9 +593,9 @@ def make_app() -> Flask:
     @app.route("/neighbors/cluster/<int:cid>")
     def neighbors_cluster(cid: int):
         try:
-            k = max(1, int(request.args.get("k", 8)))
-        except ValueError:
-            return jsonify({"error": "bad_k"}), 400
+            k = parse_int_arg("k", 8, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             state = _load_centroids()
         except FileNotFoundError as exc:
@@ -239,9 +630,9 @@ def make_app() -> Flask:
     @app.route("/neighbors/paper/<pid>")
     def neighbors_paper(pid: str):
         try:
-            k = max(1, min(50, int(request.args.get("k", 10))))
-        except ValueError:
-            return jsonify({"error": "bad_k"}), 400
+            k = parse_int_arg("k", 10, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             with db.connect() as conn:
                 cur = conn.cursor()
@@ -258,12 +649,12 @@ def make_app() -> Flask:
                     cur.close()
                     return jsonify({"error": "no_embedding", "id": pid}), 409
                 cur.execute(
-                    "SELECT id, title, embedding_biobert <=> "
-                    "(SELECT embedding_biobert FROM works WHERE id = %s) AS dist, "
+                    "SELECT id, title, (embedding_biobert)::halfvec(768) <=> "
+                    "(SELECT (embedding_biobert)::halfvec(768) FROM works WHERE id = %s) AS dist, "
                     "primary_domain "
                     "FROM works WHERE id <> %s AND embedding_biobert IS NOT NULL "
-                    "ORDER BY embedding_biobert <=> "
-                    "(SELECT embedding_biobert FROM works WHERE id = %s) "
+                    "ORDER BY (embedding_biobert)::halfvec(768) <=> "
+                    "(SELECT (embedding_biobert)::halfvec(768) FROM works WHERE id = %s) "
                     "LIMIT %s",
                     (pid, pid, pid, k),
                 )
@@ -286,7 +677,10 @@ def make_app() -> Flask:
     @app.route("/locate")
     def locate():
         q = request.args.get("q", "").strip()
-        k = int(request.args.get("k", 3))
+        try:
+            k = parse_int_arg("k", 3, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         if not q:
             return jsonify({"error": "missing q"}), 400
         try:
@@ -301,7 +695,7 @@ def make_app() -> Flask:
         cnorms = state["norms"]
         sims = (cents @ q_vec) / (cnorms * max(q_norm, 1e-8))  # (K,)
 
-        order = np.argsort(-sims)[:max(k, 1)]
+        order = np.argsort(-sims)[:k]
         top = []
         for rank, idx in enumerate(order):
             cid = state["cluster_ids"][idx]
@@ -309,6 +703,7 @@ def make_app() -> Flask:
             top.append({
                 "rank": rank + 1,
                 "cluster_id": int(cid),
+                "name": entry.get("name"),
                 "cosine": float(sims[idx]),
                 "primary_domain": entry.get("primary_domain"),
                 "size": entry.get("size"),
@@ -416,12 +811,16 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", type=str, default="127.0.0.1")
+    ap.add_argument(
+        "--allow-degraded-startup",
+        action="store_true",
+        default=False,
+        help="Start Flask even when prerequisites are missing so /healthz can report failures.",
+    )
     args = ap.parse_args()
 
-    _require_frontend()
-    _validate_manifest()
-    _validate_db()
-    print(f"[serve_viz] manifest + DB OK; listening on http://{args.host}:{args.port}")
+    _run_startup_validation(allow_degraded_startup=args.allow_degraded_startup)
+    print(f"[serve_viz] listening on http://{args.host}:{args.port}")
     app = make_app()
     app.run(host=args.host, port=args.port, debug=False)
 

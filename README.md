@@ -30,15 +30,18 @@ reports/full/viz3d/
 ## Run
 
 ```sh
-python scripts/build_umap3d.py         # one-time, ~3 min on GPU
-python scripts/build_cluster_names.py  # one-time per cluster_index.json refresh
-python scripts/serve_viz.py            # http://localhost:8765
-pytest tests/                          # backend + offline tests
+python3 scripts/build_umap3d.py         # one-time, ~3 min on GPU
+python3 scripts/build_cluster_names.py  # one-time per cluster_index.json refresh
+python3 scripts/serve_viz.py            # http://localhost:8765
+curl -fsS http://localhost:8765/healthz | python3 -m json.tool  # preflight before demos
+python3 -m pytest tests/                # backend + offline tests
 ```
+
+Before a live walkthrough, start the server and hit `/healthz`. It returns HTTP 200 with `status: ok` when required demo assets and the DB are ready, or HTTP 503 with `status: degraded` and per-check details naming any failing required preflight.
 
 ## Endpoints
 
-`/points.bin`, `/clusters.json`, `/paper/<id>`, `/paper_at_index/<i>`, `/search`, `/locate`
+`/healthz`, `/points.bin`, `/clusters.json`, `/paper/<id>`, `/paper_at_index/<i>`, `/search`, `/locate`
 plus `/sector_at?x=&y=&z=`, `/neighbors/cluster/<cid>?k=`, `/neighbors/paper/<pid>?k=`.
 
 ## Dependencies
