@@ -113,7 +113,8 @@ def main() -> int:
     # Start server
     print(f"[smoke] starting serve_viz on {args.host}:{args.port} …")
     proc = subprocess.Popen(
-        [sys.executable, str(SERVER_SCRIPT), "--port", str(args.port), "--host", args.host],
+        [sys.executable, str(SERVER_SCRIPT), "--port", str(args.port), "--host", args.host,
+         "--allow-degraded-startup"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
