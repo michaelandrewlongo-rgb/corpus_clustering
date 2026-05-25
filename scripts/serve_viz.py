@@ -700,6 +700,14 @@ def make_app() -> Flask:
         for rank, idx in enumerate(order):
             cid = state["cluster_ids"][idx]
             entry = state["clusters"].get(str(cid), {})
+            is_sub = entry.get("is_subcluster", False)
+            parent_name = None
+            if is_sub:
+                parent_id = entry.get("parent_top_level_id")
+                if parent_id is not None:
+                    parent_entry = state["clusters"].get(str(parent_id))
+                    if parent_entry:
+                        parent_name = parent_entry.get("name")
             top.append({
                 "rank": rank + 1,
                 "cluster_id": int(cid),
@@ -710,7 +718,8 @@ def make_app() -> Flask:
                 "pct_of_corpus": entry.get("pct_of_corpus"),
                 "terms": entry.get("terms", [])[:8],
                 "parent_top_level_id": entry.get("parent_top_level_id"),
-                "is_subcluster": entry.get("is_subcluster", False),
+                "is_subcluster": is_sub,
+                "parent_name": parent_name,
             })
         best = top[0]["cosine"]
         # 3-band confidence (heuristic; calibrated on a handful of test queries):

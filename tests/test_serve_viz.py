@@ -314,6 +314,8 @@ def test_locate_top_results_include_cluster_name(
                 "size": 1,
                 "primary_domain": "tumor_skull_base",
                 "terms": ["gbm"],
+                "is_subcluster": True,
+                "parent_top_level_id": 0,
             },
         },
     }))
@@ -341,15 +343,28 @@ def test_locate_top_results_include_cluster_name(
 
     app = serve_viz.make_app()
     app.config["TESTING"] = True
-    r = app.test_client().get("/locate?q=lumbar%20fusion&k=2")
+    r = app.test_client().get("/locate?q=lumbar%20fusion&k=3")
 
     assert r.status_code == 200
     top = r.get_json()["top"]
-    assert [item["cluster_id"] for item in top] == [0, 1]
+    assert [item["cluster_id"] for item in top] == [0, 1, 2]
     assert [item["name"] for item in top] == [
         "Lumbar Fusion Outcomes",
         "Cerebrovascular Thrombectomy",
+        "Tumor Skull Base",
     ]
+
+    # cluster 0 is top-level, not a subcluster
+    assert top[0]["is_subcluster"] is False
+    assert top[0]["parent_name"] is None
+
+    # cluster 1 is top-level, not a subcluster
+    assert top[1]["is_subcluster"] is False
+    assert top[1]["parent_name"] is None
+
+    # cluster 2 is a subcluster of cluster 0
+    assert top[2]["is_subcluster"] is True
+    assert top[2]["parent_name"] == "Lumbar Fusion Outcomes"
 
 
 def test_search_bad_limit_returns_400_json(client):

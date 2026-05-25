@@ -67,7 +67,7 @@ export class NearbyPanel extends EventTarget {
     } catch (e) {
       if (e && e.name === 'AbortError') return;
       if (this._disposed) return;
-      this.modeEl.textContent = 'Sector';
+      this.modeEl.textContent = 'Spatial neighbors';
       this._clearNode(this.listEl);
       this.listEl.appendChild(this._el('li', {
         className: 'np-error',
@@ -77,12 +77,12 @@ export class NearbyPanel extends EventTarget {
     }
 
     if (data && data.is_deep_space) {
-      this.modeEl.textContent = 'Sector: deep space';
+      this.modeEl.textContent = 'Spatial: deep space';
     } else {
       const nearestName = data && data.nearest
         ? NearbyPanel._textValue(data.nearest.name)
         : '';
-      this.modeEl.textContent = `Sector: ${nearestName || '—'}`;
+      this.modeEl.textContent = `Spatial: ${nearestName || '—'}`;
     }
 
     this._clearNode(this.listEl);
