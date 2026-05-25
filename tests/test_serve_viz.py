@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,46 @@ def test_search_returns_matches(client):
     data = r.get_json()
     assert len(data) >= 1
     assert any(item["id"] == "W002" for item in data)
+
+
+def test_locate_bad_k_returns_400_without_model_load(client, monkeypatch):
+    loaded = {"value": False}
+
+    class ExplodingSentenceTransformer:
+        def __init__(self, *_args, **_kwargs):
+            loaded["value"] = True
+            raise AssertionError("/locate should reject bad k before loading model")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=ExplodingSentenceTransformer),
+    )
+
+    r = client.get("/locate?q=aneurysm&k=bad")
+    assert r.status_code == 400
+    assert r.is_json
+    assert r.get_json()["error"] == "bad_k"
+    assert loaded["value"] is False
+
+
+def test_search_bad_limit_returns_400_json(client):
+    r = client.get("/search?q=thrombectomy&limit=bad")
+    assert r.status_code == 400
+    assert r.is_json
+    assert r.get_json()["error"] == "bad_limit"
+
+
+def test_search_large_limit_is_capped(client, fake_db):
+    r = client.get("/search?q=thrombectomy&limit=999")
+    assert r.status_code == 200
+
+    search_queries = [
+        params for sql, params in fake_db["executed_queries"]
+        if "ILIKE" in sql
+    ]
+    assert search_queries
+    assert search_queries[-1] == ("%thrombectomy%", 50)
 
 
 @pytest.fixture
@@ -143,6 +184,13 @@ def test_neighbors_cluster_unknown_404(client_neighbors_cluster):
     assert r.get_json()["error"] == "unknown_cluster"
 
 
+def test_neighbors_cluster_rejects_non_positive_k(client_neighbors_cluster):
+    r = client_neighbors_cluster.get("/neighbors/cluster/0?k=0")
+    assert r.status_code == 400
+    assert r.is_json
+    assert r.get_json()["error"] == "bad_k"
+
+
 def test_neighbors_paper_uses_pgvector(client):
     r = client.get("/neighbors/paper/W001?k=2")
     assert r.status_code == 200
@@ -174,6 +222,13 @@ def test_neighbors_paper_sql_uses_halfvec_hnsw_expression(client, fake_db):
         normalized_sql,
     )
     assert not re.search(r"order by\s+embedding_biobert\s*<=>", normalized_sql)
+
+
+def test_neighbors_paper_rejects_non_positive_k(client):
+    r = client.get("/neighbors/paper/W001?k=0")
+    assert r.status_code == 400
+    assert r.is_json
+    assert r.get_json()["error"] == "bad_k"
 
 
 def test_neighbors_paper_no_embedding_409(client):

@@ -25,6 +25,32 @@ CENTROIDS_768D_NPY = ROOT / "reports" / "full" / "cluster_centroids_768d.npy"
 CENTROIDS_3D_NPY = ROOT / "reports" / "full" / "viz3d" / "cluster_centroids_3d.npy"
 DEEP_SPACE_DISTANCE = 6.0  # 3D UMAP units; tune in UAT
 LOCATE_MODEL_ID = "pritamdeka/S-PubMedBert-MS-MARCO"
+MAX_DEMO_QUERY_COUNT = 50
+
+
+class BadQueryParam(ValueError):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.name = name
+
+
+def parse_int_arg(name: str, default: int, min_value: int, max_value: int) -> int:
+    """Parse an integer query arg; absent uses default, above max is clamped."""
+    raw = request.args.get(name)
+    if raw is None:
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise BadQueryParam(name) from None
+    if value < min_value:
+        raise BadQueryParam(name)
+    return min(value, max_value)
+
+
+def bad_int_arg_response(exc: BadQueryParam):
+    return jsonify({"error": f"bad_{exc.name}"}), 400
 
 
 def _require_frontend() -> None:
@@ -125,7 +151,10 @@ def make_app() -> Flask:
     @app.route("/search")
     def search():
         q = request.args.get("q", "")
-        limit = int(request.args.get("limit", 15))
+        try:
+            limit = parse_int_arg("limit", 15, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             results = _search_titles(q, limit=limit)
         except Exception as exc:
@@ -202,9 +231,9 @@ def make_app() -> Flask:
     @app.route("/neighbors/cluster/<int:cid>")
     def neighbors_cluster(cid: int):
         try:
-            k = max(1, int(request.args.get("k", 8)))
-        except ValueError:
-            return jsonify({"error": "bad_k"}), 400
+            k = parse_int_arg("k", 8, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             state = _load_centroids()
         except FileNotFoundError as exc:
@@ -239,9 +268,9 @@ def make_app() -> Flask:
     @app.route("/neighbors/paper/<pid>")
     def neighbors_paper(pid: str):
         try:
-            k = max(1, min(50, int(request.args.get("k", 10))))
-        except ValueError:
-            return jsonify({"error": "bad_k"}), 400
+            k = parse_int_arg("k", 10, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         try:
             with db.connect() as conn:
                 cur = conn.cursor()
@@ -286,7 +315,10 @@ def make_app() -> Flask:
     @app.route("/locate")
     def locate():
         q = request.args.get("q", "").strip()
-        k = int(request.args.get("k", 3))
+        try:
+            k = parse_int_arg("k", 3, 1, MAX_DEMO_QUERY_COUNT)
+        except BadQueryParam as exc:
+            return bad_int_arg_response(exc)
         if not q:
             return jsonify({"error": "missing q"}), 400
         try:
@@ -301,7 +333,7 @@ def make_app() -> Flask:
         cnorms = state["norms"]
         sims = (cents @ q_vec) / (cnorms * max(q_norm, 1e-8))  # (K,)
 
-        order = np.argsort(-sims)[:max(k, 1)]
+        order = np.argsort(-sims)[:k]
         top = []
         for rank, idx in enumerate(order):
             cid = state["cluster_ids"][idx]
