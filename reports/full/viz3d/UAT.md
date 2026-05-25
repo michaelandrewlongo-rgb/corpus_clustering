@@ -3,8 +3,9 @@
 Run before declaring done. Tick each item.
 
 Setup:
+- [ ] `python scripts/smoke_galaxy.py` exits 0, all 11 checks pass.
 - [ ] `python scripts/build_umap3d.py` completed without error.
-- [ ] `python scripts/serve_viz.py` started, log shows `manifest + DB OK; listening on http://127.0.0.1:8765`.
+- [ ] `python scripts/serve_viz.py` started, log shows `listening on http://127.0.0.1:8765`.
 
 Open http://localhost:8765 in Chrome / Firefox.
 
