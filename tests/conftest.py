@@ -55,6 +55,7 @@ def fake_clusters_json(tmp_path):
 @pytest.fixture
 def fake_db(monkeypatch):
     """Replace db.connect with a fake yielding canned rows."""
+    executed_queries = []
     PAPERS = {
         "W001": {"id": "W001", "title": "Lumbar fusion outcomes", "abstract": "Cohort of 200 patients ...",
                  "doi": "10.1/x", "year": 2021, "journal": "Spine", "primary_domain": "spine"},
@@ -65,8 +66,9 @@ def fake_db(monkeypatch):
     }
 
     class FakeCursor:
-        def __init__(self, papers): self.papers = papers; self._rows = []
+        def __init__(self, papers, executed): self.papers = papers; self.executed = executed; self._rows = []
         def execute(self, sql, params=None):
+            self.executed.append((sql, params))
             sql_lower = sql.lower()
             if "select 1" in sql_lower:
                 self._rows = [(1,)]
@@ -76,7 +78,7 @@ def fake_db(monkeypatch):
                     self._rows = []
                 else:
                     self._rows = [(pid, pid == "W_NULL")]
-            elif "embedding_biobert <=>" in sql_lower and "order by" in sql_lower:
+            elif "<=>" in sql_lower and "order by" in sql_lower:
                 # pgvector neighbor query: ORDER BY embedding_biobert <=> (...) LIMIT k
                 self._rows = [
                     ("W002", "MCA thrombectomy registry", 0.12, "cerebrovascular"),
@@ -99,17 +101,17 @@ def fake_db(monkeypatch):
         def close(self): pass
 
     class FakeConn:
-        def __init__(self, papers): self.papers = papers
-        def cursor(self): return FakeCursor(self.papers)
+        def __init__(self, papers, executed): self.papers = papers; self.executed = executed
+        def cursor(self): return FakeCursor(self.papers, self.executed)
         def close(self): pass
         def __enter__(self): return self
         def __exit__(self, *a): self.close()
 
     def fake_connect(*args, **kwargs):
-        return FakeConn(PAPERS)
+        return FakeConn(PAPERS, executed_queries)
 
     monkeypatch.setattr("db.connect", fake_connect)
-    return PAPERS
+    return {"papers": PAPERS, "executed_queries": executed_queries}
 
 
 @pytest.fixture

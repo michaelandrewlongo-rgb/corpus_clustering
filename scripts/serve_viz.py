@@ -258,12 +258,12 @@ def make_app() -> Flask:
                     cur.close()
                     return jsonify({"error": "no_embedding", "id": pid}), 409
                 cur.execute(
-                    "SELECT id, title, embedding_biobert <=> "
-                    "(SELECT embedding_biobert FROM works WHERE id = %s) AS dist, "
+                    "SELECT id, title, (embedding_biobert)::halfvec(768) <=> "
+                    "(SELECT (embedding_biobert)::halfvec(768) FROM works WHERE id = %s) AS dist, "
                     "primary_domain "
                     "FROM works WHERE id <> %s AND embedding_biobert IS NOT NULL "
-                    "ORDER BY embedding_biobert <=> "
-                    "(SELECT embedding_biobert FROM works WHERE id = %s) "
+                    "ORDER BY (embedding_biobert)::halfvec(768) <=> "
+                    "(SELECT (embedding_biobert)::halfvec(768) FROM works WHERE id = %s) "
                     "LIMIT %s",
                     (pid, pid, pid, k),
                 )

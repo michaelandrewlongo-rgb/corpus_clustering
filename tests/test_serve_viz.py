@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -150,6 +151,29 @@ def test_neighbors_paper_uses_pgvector(client):
     ids = [n["id"] for n in data["neighbors"]]
     assert ids == ["W002", "W003"]
     assert data["neighbors"][0]["cosine"] == pytest.approx(0.88, abs=1e-6)
+
+
+def test_neighbors_paper_sql_uses_halfvec_hnsw_expression(client, fake_db):
+    r = client.get("/neighbors/paper/W001?k=2")
+    assert r.status_code == 200
+
+    neighbor_queries = [
+        sql for sql, _params in fake_db["executed_queries"]
+        if "<=>" in sql and "ORDER BY" in sql
+    ]
+    assert neighbor_queries, "paper-neighbor query was not executed"
+    normalized_sql = " ".join(neighbor_queries[-1].split()).lower()
+
+    assert "halfvec(768)" in normalized_sql
+    assert re.search(
+        r"order by\s+\(?embedding_biobert\)?::halfvec\(768\)\s*<=>",
+        normalized_sql,
+    )
+    assert re.search(
+        r"<=>\s*\(select\s+\(?embedding_biobert\)?::halfvec\(768\)",
+        normalized_sql,
+    )
+    assert not re.search(r"order by\s+embedding_biobert\s*<=>", normalized_sql)
 
 
 def test_neighbors_paper_no_embedding_409(client):
