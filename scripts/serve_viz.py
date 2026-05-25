@@ -341,6 +341,7 @@ def make_app() -> Flask:
             top.append({
                 "rank": rank + 1,
                 "cluster_id": int(cid),
+                "name": entry.get("name"),
                 "cosine": float(sims[idx]),
                 "primary_domain": entry.get("primary_domain"),
                 "size": entry.get("size"),

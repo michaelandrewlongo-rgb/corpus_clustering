@@ -79,6 +79,77 @@ def test_locate_bad_k_returns_400_without_model_load(client, monkeypatch):
     assert loaded["value"] is False
 
 
+def test_locate_top_results_include_cluster_name(
+    fake_viz3d_dir,
+    fake_clusters_json,
+    fake_centroids_768d,
+    fake_db,
+    monkeypatch,
+):
+    import numpy as np
+    import serve_viz
+
+    fake_clusters_json.write_text(json.dumps({
+        "meta": {"n_papers": 4, "n_clusters": 3, "cluster_id_order": [0, 1, 2]},
+        "clusters": {
+            "0": {
+                "cluster_id": 0,
+                "name": "Lumbar Fusion Outcomes",
+                "size": 2,
+                "primary_domain": "spine",
+                "terms": ["tlif"],
+            },
+            "1": {
+                "cluster_id": 1,
+                "name": "Cerebrovascular Thrombectomy",
+                "size": 1,
+                "primary_domain": "cerebrovascular",
+                "terms": ["mca"],
+            },
+            "2": {
+                "cluster_id": 2,
+                "name": "Tumor Skull Base",
+                "size": 1,
+                "primary_domain": "tumor_skull_base",
+                "terms": ["gbm"],
+            },
+        },
+    }))
+
+    class FakeSentenceTransformer:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def encode(self, text, normalize_embeddings=False):
+            assert text == "lumbar fusion"
+            assert normalize_embeddings is False
+            vec = np.zeros(768, dtype=np.float32)
+            vec[0] = 1.0
+            return vec
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+    )
+    monkeypatch.setattr(serve_viz, "VIZ_DIR", fake_viz3d_dir)
+    monkeypatch.setattr(serve_viz, "CLUSTERS_JSON", fake_clusters_json)
+    monkeypatch.setattr(serve_viz, "CENTROIDS_768D_NPY", fake_centroids_768d)
+    monkeypatch.setattr(serve_viz, "_require_frontend", lambda: None)
+
+    app = serve_viz.make_app()
+    app.config["TESTING"] = True
+    r = app.test_client().get("/locate?q=lumbar%20fusion&k=2")
+
+    assert r.status_code == 200
+    top = r.get_json()["top"]
+    assert [item["cluster_id"] for item in top] == [0, 1]
+    assert [item["name"] for item in top] == [
+        "Lumbar Fusion Outcomes",
+        "Cerebrovascular Thrombectomy",
+    ]
+
+
 def test_search_bad_limit_returns_400_json(client):
     r = client.get("/search?q=thrombectomy&limit=bad")
     assert r.status_code == 400
