@@ -47,6 +47,7 @@ export class HUD extends EventTarget {
     const shell = this._el('div', { id: 'hud', className: 'hud hud-shell' });
 
     const topBar = this._el('div', {
+      id: 'hud-top',
       className: 'hud-top-bar hud-warp-bar',
       attrs: { role: 'search', 'aria-label': 'Warp search' },
     });
@@ -72,7 +73,7 @@ export class HUD extends EventTarget {
     topBar.appendChild(results);
 
     const drawer = this._el('aside', {
-      id: 'paper-drawer',
+      id: 'hud-drawer',
       className: 'hud-paper-drawer',
       hidden: true,
       attrs: { 'aria-hidden': 'true', 'aria-label': 'Paper details' },
@@ -98,6 +99,7 @@ export class HUD extends EventTarget {
     drawer.appendChild(drawerBody);
 
     const bottomBar = this._el('div', {
+      id: 'hud-bottom',
       className: 'hud-bottom-bar hud-you-are-here-bar',
       attrs: { 'aria-live': 'polite' },
     });
