@@ -288,6 +288,7 @@ export class HUD extends EventTarget {
     else if (dominant === absY) dir = y > 0 ? 'Up' : 'Down';
     else dir = z > 0 ? 'N' : 'S';
     this.orientationText.textContent = `· ${dir} ${dist.toFixed(0)}u`;
+  }
 
   showError(msg) {
     const text = HUD._textValue(msg);
