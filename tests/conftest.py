@@ -42,7 +42,7 @@ def fake_viz3d_dir(tmp_path):
 def fake_clusters_json(tmp_path):
     p = tmp_path / "cluster_index.json"
     p.write_text(json.dumps({
-        "meta": {"n_papers": 4, "n_clusters": 3},
+        "meta": {"n_papers": 4, "n_clusters": 3, "cluster_id_order": [0, 1, 2]},
         "clusters": {
             "0": {"cluster_id": 0, "size": 2, "primary_domain": "spine", "terms": ["tlif"]},
             "1": {"cluster_id": 1, "size": 1, "primary_domain": "cerebrovascular", "terms": ["mca"]},

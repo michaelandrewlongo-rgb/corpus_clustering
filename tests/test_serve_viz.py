@@ -60,9 +60,11 @@ def test_healthz_happy_path_reports_required_checks(health_context):
         "manifest_points",
         "ids_npy",
         "cluster_index",
+        "artifact_consistency",
         "centroids_3d",
         "centroids_768d",
         "db",
+        "db_schema",
     }
     assert expected_required <= set(data["checks"])
     for name in expected_required:
@@ -80,6 +82,127 @@ def test_healthz_missing_required_artifact_returns_degraded_503(health_context):
     assert data["status"] == "degraded"
     assert data["checks"]["centroids_768d"]["status"] != "ok"
     assert data["checks"]["centroids_768d"]["required"] is True
+
+
+def test_startup_validation_strict_raises_but_allow_degraded_does_not(monkeypatch, capsys):
+    import serve_viz
+
+    def fail_frontend():
+        raise RuntimeError("missing frontend")
+
+    monkeypatch.setattr(serve_viz, "_require_frontend", fail_frontend)
+    monkeypatch.setattr(
+        serve_viz,
+        "build_health_report",
+        lambda: ({"status": "degraded", "checks": {"frontend_index": {"status": "fail", "required": True}}}, 503),
+    )
+
+    with pytest.raises(RuntimeError, match="missing frontend"):
+        serve_viz._run_startup_validation(allow_degraded_startup=False)
+
+    serve_viz._run_startup_validation(allow_degraded_startup=True)
+    assert "degraded" in capsys.readouterr().out.lower()
+
+
+def test_main_passes_allow_degraded_startup_flag(monkeypatch):
+    import serve_viz
+
+    seen = {}
+
+    class FakeApp:
+        def run(self, *, host, port, debug):
+            seen["run"] = {"host": host, "port": port, "debug": debug}
+
+    def fake_validation(*, allow_degraded_startup):
+        seen["allow_degraded_startup"] = allow_degraded_startup
+
+    monkeypatch.setattr(sys, "argv", ["serve_viz.py", "--allow-degraded-startup", "--host", "0.0.0.0", "--port", "9999"])
+    monkeypatch.setattr(serve_viz, "_run_startup_validation", fake_validation)
+    monkeypatch.setattr(serve_viz, "make_app", lambda: FakeApp())
+
+    serve_viz.main()
+
+    assert seen["allow_degraded_startup"] is True
+    assert seen["run"] == {"host": "0.0.0.0", "port": 9999, "debug": False}
+
+
+def test_healthz_artifact_consistency_mismatch_returns_degraded_503(health_context, fake_clusters_json):
+    cluster_index = json.loads(fake_clusters_json.read_text())
+    cluster_index["meta"]["n_papers"] = 999
+    fake_clusters_json.write_text(json.dumps(cluster_index))
+
+    r = health_context["client"].get("/healthz")
+
+    assert r.status_code == 503
+    data = r.get_json()
+    assert data["status"] == "degraded"
+    assert data["checks"]["artifact_consistency"]["required"] is True
+    assert data["checks"]["artifact_consistency"]["status"] == "fail"
+    assert "n_points" in data["checks"]["artifact_consistency"]["detail"]["error"]
+
+
+def test_healthz_db_schema_probe_failure_returns_degraded_503(health_context, monkeypatch):
+    class FailingSchemaCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            sql_lower = sql.lower()
+            if "select 1" in sql_lower:
+                self._rows = [(1,)]
+                return
+            if "from works" in sql_lower:
+                raise RuntimeError("missing column primary_domain")
+            self._rows = []
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def close(self):
+            pass
+
+    class FailingSchemaConn:
+        def cursor(self):
+            return FailingSchemaCursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    monkeypatch.setattr("db.connect", lambda *args, **kwargs: FailingSchemaConn())
+
+    r = health_context["client"].get("/healthz")
+
+    assert r.status_code == 503
+    data = r.get_json()
+    assert data["status"] == "degraded"
+    assert data["checks"]["db"]["status"] == "ok"
+    assert data["checks"]["db_schema"]["required"] is True
+    assert data["checks"]["db_schema"]["status"] == "fail"
+    assert "primary_domain" in data["checks"]["db_schema"]["detail"]["error"]
+
+
+def test_healthz_reads_ids_npy_header_without_loading_object_array(health_context, fake_ids_npy, monkeypatch):
+    import numpy as np
+    import serve_viz
+
+    real_load = np.load
+
+    def guarded_load(path, *args, **kwargs):
+        if Path(path) == fake_ids_npy:
+            raise AssertionError("/healthz must inspect ids.npy header without loading object array")
+        return real_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(serve_viz.np, "load", guarded_load)
+
+    r = health_context["client"].get("/healthz")
+
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["checks"]["ids_npy"]["status"] == "ok"
+    assert data["status"] == "ok"
 
 
 def test_healthz_does_not_import_sentence_transformers(health_context, monkeypatch):
