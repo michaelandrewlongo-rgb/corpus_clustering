@@ -28,7 +28,7 @@ LOCATE_MODEL_ID = "pritamdeka/S-PubMedBert-MS-MARCO"
 
 
 def _require_frontend() -> None:
-    for name in ("index.html", "viz.js"):
+    for name in ("index.html",):
         if not (VIZ_DIR / name).exists():
             raise RuntimeError(
                 f"Missing frontend asset: {VIZ_DIR/name}. "
@@ -98,10 +98,6 @@ def make_app() -> Flask:
     @app.route("/")
     def index():
         return send_from_directory(VIZ_DIR, "index.html")
-
-    @app.route("/viz.js")
-    def vizjs():
-        return send_from_directory(VIZ_DIR, "viz.js")
 
     @app.route("/points.bin")
     def points_bin():
@@ -397,6 +393,18 @@ def make_app() -> Flask:
             "is_deep_space": float(d[nearest_idx]) > DEEP_SPACE_DISTANCE,
             "nearby": nearby,
         })
+
+    @app.route("/<path:fname>")
+    def static_module(fname):
+        # Only serve .js / .css from VIZ_DIR; reject anything else.
+        if not (fname.endswith(".js") or fname.endswith(".css")):
+            abort(404)
+        target = (VIZ_DIR / fname).resolve()
+        if not str(target).startswith(str(VIZ_DIR.resolve())):
+            abort(404)
+        if not target.exists():
+            abort(404)
+        return send_from_directory(VIZ_DIR, fname, mimetype="application/javascript")
 
     return app
 
