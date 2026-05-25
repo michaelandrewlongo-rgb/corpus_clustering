@@ -433,15 +433,25 @@ export class GalaxyScene {
         return;
       }
 
+      const candidates = [];
       for (const cluster of clusters) {
+        if (!cluster || typeof cluster !== 'object') continue;
+        const centroid = GalaxyScene._toFiniteVector3(cluster.centroid_3d);
+        if (!centroid) continue;
+        candidates.push({ cluster, centroid });
+      }
+      // Rank top-level clusters by size so the largest stay visible at wide zoom.
+      const topLevelRanked = candidates
+        .filter(c => !c.cluster.is_subcluster)
+        .sort((a, b) => (Number(b.cluster.size) || 0) - (Number(a.cluster.size) || 0));
+      const rankMap = new Map();
+      topLevelRanked.forEach(({ cluster }, i) => rankMap.set(cluster.cluster_id, i));
+
+      for (const { cluster, centroid } of candidates) {
         let texture = null;
         let material = null;
         let sprite = null;
         try {
-          if (!cluster || typeof cluster !== 'object') continue;
-          const centroid = GalaxyScene._toFiniteVector3(cluster.centroid_3d);
-          if (!centroid) continue;
-
           const clusterId = cluster.cluster_id;
           const label = cluster.name || `C${clusterId}`;
           texture = this._makeLabelTexture(label);
@@ -449,11 +459,18 @@ export class GalaxyScene {
             map: texture,
             transparent: true,
             depthWrite: false,
+            opacity: 0,
           });
           sprite = new THREE.Sprite(material);
           sprite.position.set(centroid[0], centroid[1], centroid[2]);
-          const s = cluster.is_subcluster ? 2.0 : 4.0;
-          sprite.scale.set(s * 4, s, 1);
+          const isSub = !!cluster.is_subcluster;
+          // Smaller sprites so they don't drown the cloud; opacity is driven per-frame.
+          const w = isSub ? 3.0 : 5.0;
+          sprite.scale.set(w, w * 0.28, 1);
+          sprite.userData = {
+            isSubcluster: isSub,
+            rank: isSub ? Infinity : (rankMap.get(clusterId) ?? Infinity),
+          };
           this.scene.add(sprite);
           this.sprites.push(sprite);
         } catch (error) {
@@ -518,12 +535,76 @@ export class GalaxyScene {
     if (!this._hasSize && !this._safeCall(() => this._resize(), 'resize')) return;
     if (!this._hasSize) return;
 
+    this._updateSpriteOpacity();
+
     try {
       this.renderer.clear(true, true, true);
       this.renderer.render(this.scene, this.tCamera);
     } catch (error) {
       this._fail(GalaxyScene._withContext('render', error));
     }
+  }
+
+  // Fade labels by camera distance + cluster size rank.
+  //   - Top-12 by size: visible everywhere, brighter when near.
+  //   - Other top-level: only visible when reasonably close.
+  //   - Subclusters: only visible when very close.
+  //   - Hard cap: at most 15 labels visible at any time (priority: proximity + size rank).
+  _updateSpriteOpacity() {
+    if (!Array.isArray(this.sprites) || !this.sprites.length || !this.tCamera) return;
+    const camPos = this.tCamera.position;
+    const MAX_VISIBLE = 15;
+    const scored = [];
+    for (const sprite of this.sprites) {
+      const ud = sprite.userData || {};
+      const dx = sprite.position.x - camPos.x;
+      const dy = sprite.position.y - camPos.y;
+      const dz = sprite.position.z - camPos.z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+      // Subclusters only within 8 units
+      if (ud.isSubcluster && dist > 8) {
+        sprite.visible = false;
+        if (sprite.material) sprite.material.opacity = 0;
+        continue;
+      }
+
+      // Priority: size rank (inverted, lower=bigger) + proximity
+      const rank = ud.rank ?? Infinity;
+      const rankScore = rank < 12 ? 1.0 - rank / 12 : 0.0;
+      const proxScore = 1.0 - Math.min(dist / 30, 1.0);
+      const priority = ud.isSubcluster ? proxScore * 0.5 : rankScore * 0.6 + proxScore * 0.4;
+      scored.push({ sprite, priority, dist, ud });
+    }
+
+    // Sort by priority descending, cap at MAX_VISIBLE
+    scored.sort((a, b) => b.priority - a.priority);
+    scored.forEach((item, i) => {
+      const { sprite, dist, ud } = item;
+      const visible = i < MAX_VISIBLE;
+      if (!visible) {
+        sprite.visible = false;
+        if (sprite.material) sprite.material.opacity = 0;
+        return;
+      }
+      let opacity;
+      if (ud.isSubcluster) {
+        opacity = GalaxyScene._smoothFade(dist, 4, 10) * 0.7;
+      } else if ((ud.rank ?? Infinity) < 12) {
+        opacity = 0.20 + GalaxyScene._smoothFade(dist, 5, 25) * 0.6;
+      } else {
+        opacity = GalaxyScene._smoothFade(dist, 5, 14) * 0.7;
+      }
+      if (sprite.material) sprite.material.opacity = opacity;
+      sprite.visible = opacity > 0.01;
+    });
+  }
+
+  static _smoothFade(d, near, far) {
+    if (d <= near) return 1;
+    if (d >= far) return 0;
+    const t = 1 - (d - near) / (far - near);
+    return t * t * (3 - 2 * t);
   }
 
   disable() {

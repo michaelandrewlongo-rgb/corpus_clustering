@@ -22,6 +22,7 @@ export class HUD extends EventTarget {
     this.results = null;
     this.sectorText = null;
     this.coordsText = null;
+    this.orientationText = null;
     this.errorText = null;
     this.drawer = null;
     this.drawerClose = null;
@@ -120,10 +121,16 @@ export class HUD extends EventTarget {
       hidden: true,
       attrs: { 'aria-hidden': 'true' },
     });
+    const orientationText = this._el('span', {
+      id: 'hud-orientation',
+      className: 'hud-orientation-text',
+      text: '',
+    });
     bottomBar.appendChild(hereLabel);
     bottomBar.appendChild(sectorText);
     bottomBar.appendChild(coordsText);
     bottomBar.appendChild(errorText);
+    bottomBar.appendChild(orientationText);
 
     shell.appendChild(topBar);
     shell.appendChild(drawer);
@@ -135,6 +142,7 @@ export class HUD extends EventTarget {
     this.results = results;
     this.sectorText = sectorText;
     this.coordsText = coordsText;
+    this.orientationText = orientationText;
     this.errorText = errorText;
     this.drawer = drawer;
     this.drawerClose = drawerClose;
@@ -226,12 +234,14 @@ export class HUD extends EventTarget {
   setCurrentSector({ name, is_deep_space, nearest } = {}) {
     if (is_deep_space) {
       this.sectorText.textContent = 'Sector: deep space';
+      this.orientationText.textContent = '';
       return;
     }
 
     const nearestName = nearest && (nearest.name || nearest.primary_domain);
     const sectorName = HUD._textValue(name || nearestName) || '—';
     this.sectorText.textContent = `Sector: ${sectorName}`;
+    this._maybeUpdateOrientation();
   }
 
   _maybeUpdateCoords() {
@@ -248,7 +258,36 @@ export class HUD extends EventTarget {
     this.coordsText.textContent = coords
       ? `(${coords.map(value => value.toFixed(1)).join(', ')})`
       : EMPTY_COORDS;
+
+    this._maybeUpdateOrientation();
   }
+
+  _maybeUpdateOrientation() {
+    if (!this.orientationText) return;
+    let target = null;
+    try {
+      target = this.camera && this.camera.viewState && this.camera.viewState.target;
+    } catch (_) {
+      target = null;
+    }
+    const coords = HUD._vector3(target);
+    if (!coords) {
+      this.orientationText.textContent = '';
+      return;
+    }
+    const [x, y, z] = coords;
+    const dist = Math.sqrt(x * x + y * y + z * z);
+    if (dist < 2) {
+      this.orientationText.textContent = '· core';
+      return;
+    }
+    const absX = Math.abs(x); const absY = Math.abs(y); const absZ = Math.abs(z);
+    const dominant = Math.max(absX, absY, absZ);
+    let dir;
+    if (dominant === absX) dir = x > 0 ? 'E' : 'W';
+    else if (dominant === absY) dir = y > 0 ? 'Up' : 'Down';
+    else dir = z > 0 ? 'N' : 'S';
+    this.orientationText.textContent = `· ${dir} ${dist.toFixed(0)}u`;
 
   showError(msg) {
     const text = HUD._textValue(msg);

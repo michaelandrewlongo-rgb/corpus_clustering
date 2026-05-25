@@ -35,6 +35,15 @@ import { NearbyPanel } from './nearby_panel.js';
     onWarp: (opts) => camera.warpTo({ durationMs: 1600, ...opts }),
   });
 
+  const tooltip = document.getElementById('cluster-tooltip');
+  let _tooltipTarget = null;
+  document.addEventListener('mousemove', (e) => {
+    if (_tooltipTarget && tooltip) {
+      tooltip.style.left = (e.clientX + 14) + 'px';
+      tooltip.style.top = (e.clientY + 14) + 'px';
+    }
+  });
+
   const deckLayer = new DeckLayer({
     canvas, camera, N, positions, colors, centroidData,
     onPaperClick: async (idx) => {
@@ -53,7 +62,20 @@ import { NearbyPanel } from './nearby_panel.js';
         camera.warpTo({ target: cluster.centroid_3d, zoom: 6, durationMs: 1600 });
       }
     },
-    onClusterHover: () => {},
+    onClusterHover: (cluster) => {
+      if (!tooltip) return;
+      if (cluster) {
+        const name = cluster.name || `C${cluster.cluster_id}`;
+        const size = cluster.size || 0;
+        const domain = cluster.primary_domain || '';
+        tooltip.innerHTML = `<div class="ct-name">${name}</div><div class="ct-meta">${domain} · ${size} papers</div>`;
+        tooltip.hidden = false;
+        _tooltipTarget = cluster;
+      } else {
+        tooltip.hidden = true;
+        _tooltipTarget = null;
+      }
+    },
   });
 
   const overlayCanvas = document.getElementById('overlay-canvas');
