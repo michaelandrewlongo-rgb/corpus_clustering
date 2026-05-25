@@ -32,7 +32,7 @@ def _require_frontend() -> None:
         if not (VIZ_DIR / name).exists():
             raise RuntimeError(
                 f"Missing frontend asset: {VIZ_DIR/name}. "
-                f"Run scripts/build_umap3d.py first, then commit index.html + viz.js."
+                f"Run scripts/build_umap3d.py first, then commit index.html + app.js (and module assets)."
             )
 
 
@@ -400,11 +400,14 @@ def make_app() -> Flask:
         if not (fname.endswith(".js") or fname.endswith(".css")):
             abort(404)
         target = (VIZ_DIR / fname).resolve()
-        if not str(target).startswith(str(VIZ_DIR.resolve())):
+        try:
+            target.relative_to(VIZ_DIR.resolve())
+        except ValueError:
             abort(404)
         if not target.exists():
             abort(404)
-        return send_from_directory(VIZ_DIR, fname, mimetype="application/javascript")
+        mt = "text/css" if fname.endswith(".css") else "application/javascript"
+        return send_from_directory(VIZ_DIR, fname, mimetype=mt)
 
     return app
 
