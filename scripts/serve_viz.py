@@ -5,8 +5,10 @@ Run: python scripts/serve_viz.py [--port 8765]
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
+import struct
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -150,16 +152,46 @@ def _check_manifest_points() -> dict:
         return _health_fail({"path": str(manifest_path), "error": str(exc)})
 
 
+def _read_npy_header_dims(path: Path) -> tuple[int, ...] | None:
+    """Parse an NPY file header to extract shape without loading the array.
+
+    Reads only the magic + version + header bytes, then uses ast.literal_eval
+    to parse the Python dict literal.  Returns the shape tuple, or None if the
+    file is not a valid NPY file.
+    """
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(6)
+            if magic != b"\x93NUMPY":
+                return None
+            major, minor = struct.unpack("BB", fh.read(2))
+            if major == 1:
+                header_len, = struct.unpack("<H", fh.read(2))
+            elif major in (2, 3):
+                header_len, = struct.unpack("<I", fh.read(4))
+            else:
+                return None
+            header_raw = fh.read(header_len)
+            header = ast.literal_eval(header_raw.decode("ascii", errors="replace"))
+        if not isinstance(header, dict) or "shape" not in header:
+            return None
+        return tuple(header["shape"])
+    except Exception:
+        return None
+
+
 def _check_ids_npy() -> dict:
     path = IDS_NPY
     try:
         if not path.is_file():
             return _health_fail({"path": str(path), "error": "missing"})
-        arr = np.load(path, allow_pickle=True)
-        shape = [int(dim) for dim in arr.shape]
-        if arr.ndim != 1 or arr.shape[0] <= 0:
+        shape_tuple = _read_npy_header_dims(path)
+        if shape_tuple is None:
+            return _health_fail({"path": str(path), "error": "not_valid_npy"})
+        shape = list(shape_tuple)
+        if len(shape) != 1 or shape[0] <= 0:
             return _health_fail({"path": str(path), "error": "bad_shape", "shape": shape})
-        return _health_ok({"path": str(path), "shape": shape, "dtype": str(arr.dtype)})
+        return _health_ok({"path": str(path), "shape": shape})
     except Exception as exc:
         return _health_fail({"path": str(path), "error": str(exc)})
 
@@ -208,6 +240,69 @@ def _check_cluster_index() -> dict:
         return _health_fail({"path": str(path), "error": str(exc)})
 
 
+def _check_artifact_consistency() -> dict:
+    """Cross-validate artifact counts across manifest, ids.npy, cluster_index, and centroids."""
+    try:
+        manifest_path = VIZ_DIR / "manifest.json"
+        if not manifest_path.is_file():
+            return _health_fail({"error": "manifest missing"})
+        manifest = json.loads(manifest_path.read_text())
+        n_points = _as_plain_int(manifest.get("n_points"))
+        n_clusters_manifest = _as_plain_int(manifest.get("n_clusters"))
+        if n_points is None or n_clusters_manifest is None:
+            return _health_fail({"error": "manifest missing n_points or n_clusters"})
+
+        ids_shape = _read_npy_header_dims(IDS_NPY)
+        ids_count = ids_shape[0] if ids_shape and len(ids_shape) == 1 else None
+
+        ci_path = CLUSTERS_JSON
+        if not ci_path.is_file():
+            return _health_fail({"error": "cluster_index.json missing"})
+        ci = json.loads(ci_path.read_text())
+        ci_meta = ci.get("meta", {}) if isinstance(ci, dict) else {}
+        ci_n_papers = _as_plain_int(ci_meta.get("n_papers"))
+        ci_n_clusters = _as_plain_int(ci_meta.get("n_clusters"))
+        clusters_dict = ci.get("clusters", {}) if isinstance(ci, dict) else {}
+
+        cents_768d_shape = _read_npy_header_dims(CENTROIDS_768D_NPY)
+        cents_768d_rows = cents_768d_shape[0] if cents_768d_shape and len(cents_768d_shape) == 2 else None
+
+        cents_3d_shape = _read_npy_header_dims(CENTROIDS_3D_NPY)
+        cents_3d_rows = cents_3d_shape[0] if cents_3d_shape and len(cents_3d_shape) == 2 else None
+
+        errors: list[str] = []
+        if ids_count is not None and ids_count != n_points:
+            errors.append(f"manifest.n_points={n_points} != len(ids.npy)={ids_count}")
+        if ci_n_papers is not None and ci_n_papers != n_points:
+            errors.append(f"manifest.n_points={n_points} != cluster_index.meta.n_papers={ci_n_papers}")
+        if ci_n_clusters is not None and ci_n_clusters != n_clusters_manifest:
+            errors.append(
+                f"manifest.n_clusters={n_clusters_manifest} "
+                f"!= cluster_index.meta.n_clusters={ci_n_clusters}"
+            )
+        if ci_n_clusters is not None and len(clusters_dict) != ci_n_clusters:
+            errors.append(
+                f"cluster_index.meta.n_clusters={ci_n_clusters} "
+                f"!= len(clusters)={len(clusters_dict)}"
+            )
+        if cents_768d_rows is not None and ci_n_clusters is not None and cents_768d_rows != ci_n_clusters:
+            errors.append(f"centroids_768d rows={cents_768d_rows} != n_clusters={ci_n_clusters}")
+        if cents_3d_rows is not None and ci_n_clusters is not None and cents_3d_rows != ci_n_clusters:
+            errors.append(f"centroids_3d rows={cents_3d_rows} != n_clusters={ci_n_clusters}")
+
+        if errors:
+            return _health_fail({"error": "; ".join(errors)})
+
+        return _health_ok({
+            "n_points": n_points,
+            "n_clusters": n_clusters_manifest,
+            "ids_count": ids_count,
+            "ci_n_papers": ci_n_papers,
+        })
+    except Exception as exc:
+        return _health_fail({"error": str(exc)})
+
+
 def _check_npy_matrix(path: Path, *, expected_last_dim: int) -> dict:
     try:
         if not path.is_file():
@@ -238,6 +333,27 @@ def _check_db() -> dict:
         if row != (1,):
             return _health_fail({"error": "unexpected SELECT 1 result", "row": repr(row)})
         return _health_ok({"query": "SELECT 1"})
+    except Exception as exc:
+        return _health_fail({"error": str(exc)})
+
+
+def _check_db_schema() -> dict:
+    """Probe that the works table has the columns the demo queries."""
+    try:
+        with db.connect() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT id, title, abstract, primary_domain, "
+                    "pub_year, journal_id, embedding_biobert "
+                    "FROM works LIMIT 1"
+                )
+                cur.fetchone()
+            finally:
+                cur.close()
+        return _health_ok({
+            "schema": "works: id, title, abstract, primary_domain, pub_year, journal_id, embedding_biobert",
+        })
     except Exception as exc:
         return _health_fail({"error": str(exc)})
 
@@ -284,9 +400,11 @@ def build_health_report() -> tuple[dict, int]:
         "manifest_points": _check_manifest_points(),
         "ids_npy": _check_ids_npy(),
         "cluster_index": _check_cluster_index(),
+        "artifact_consistency": _check_artifact_consistency(),
         "centroids_3d": _check_npy_matrix(CENTROIDS_3D_NPY, expected_last_dim=3),
         "centroids_768d": _check_npy_matrix(CENTROIDS_768D_NPY, expected_last_dim=768),
         "db": _check_db(),
+        "db_schema": _check_db_schema(),
         "locate_model_cache": _check_locate_model_cache(),
     }
     degraded = any(
@@ -295,6 +413,31 @@ def build_health_report() -> tuple[dict, int]:
     )
     status = "degraded" if degraded else "ok"
     return {"status": status, "checks": checks}, 503 if degraded else 200
+
+
+def _run_startup_validation(*, allow_degraded_startup: bool = False) -> None:
+    """Validate startup conditions.
+
+    In strict mode (default), raises on any missing prerequisite.
+    In degraded mode, logs a health report but never raises — Flask starts
+    so /healthz can report the failures.
+    """
+    if allow_degraded_startup:
+        report, code = build_health_report()
+        status = report["status"]
+        if status != "ok":
+            print(f"[serve_viz] WARNING: degraded startup — healthz status={status}")
+            for name, check in report["checks"].items():
+                if check.get("required") and check.get("status") != "ok":
+                    detail = check.get("detail", "")
+                    print(f"[serve_viz]   {name}: {check['status']}  {detail!r}")
+            print("[serve_viz] degraded startup allowed; listening (some features unavailable)")
+        else:
+            print("[serve_viz] allow-degraded-startup set but all checks pass; starting normally")
+    else:
+        _require_frontend()
+        _validate_manifest()
+        _validate_db()
 
 
 @lru_cache(maxsize=2000)
@@ -668,12 +811,16 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", type=str, default="127.0.0.1")
+    ap.add_argument(
+        "--allow-degraded-startup",
+        action="store_true",
+        default=False,
+        help="Start Flask even when prerequisites are missing so /healthz can report failures.",
+    )
     args = ap.parse_args()
 
-    _require_frontend()
-    _validate_manifest()
-    _validate_db()
-    print(f"[serve_viz] manifest + DB OK; listening on http://{args.host}:{args.port}")
+    _run_startup_validation(allow_degraded_startup=args.allow_degraded_startup)
+    print(f"[serve_viz] listening on http://{args.host}:{args.port}")
     app = make_app()
     app.run(host=args.host, port=args.port, debug=False)
 
