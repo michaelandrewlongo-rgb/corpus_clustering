@@ -1,76 +1,112 @@
-# corpus_clustering — Galaxy Explorer (NIRscope)
+# corpus_clustering — Neurosurgery Literature Topology
 
-Navigable galaxy of clustered neurosurgery literature. Three.js overlay (starfield, nebulae, named cluster labels) on a deck.gl point cloud of 788k papers. Free-text `/locate` query warps the camera to the matching cluster; "Nearby" panel surfaces semantic neighbors of the current sector or open paper.
+Unsupervised topology of 788K neurosurgery papers: BioBERT embeddings, UMAP+HDBSCAN clustering, and a reusable semantic search module. The 3D Galaxy Explorer frontend has been archived; the backend semantic machinery is now a standalone module integrated into CasePrep as `search_corpus_semantic` and `neighbors_paper` MCP tools.
 
 ## Layout
 
 ```
+corpus_topology.py         Reusable semantic search module (no Flask, no 3D)
 scripts/
   build_umap3d.py          cuML 3D UMAP + packed points.bin + cluster_centroids_3d.npy
-  build_cluster_names.py   bake `name` into cluster_index.json (domain+term labels, subcluster parent-prefixed)
-  serve_viz.py             Flask server with /healthz, /locate, /sector_at, /neighbors, degraded-startup mode
+  build_cluster_names.py   bake `name` into cluster_index.json (domain+term labels)
+  serve_viz.py             Flask server (galaxy demo — frontend archived, server retained)
   smoke_galaxy.py          Hit every endpoint, exit 0 on all-pass
   screenshot_walkthrough.py  Playwright capture of 8 key demo states
 tests/
   conftest.py              Shared fixtures
   test_serve_viz.py        30+ backend tests
   test_build_cluster_names.py  14 naming tests
-reports/full/viz3d/
-  index.html               Stage + canvases + HUD slots + tooltip CSS
-  app.js                   Entry: wires everything + cluster hover tooltip
-  camera_controller.js     View-state owner + warp tween
-  deck_layer.js            deck.gl PointCloudLayer + ScatterplotLayer (cluster bubbles)
-  galaxy_scene.js          Three.js scene (starfield, nebulae, priority-culled sprites)
-  warp_trail.js            Warp particles
-  hud.js                   DOM HUD (warp bar, drawer, sector bar, orientation card)
-  nearby_panel.js          Right-rail panel (Spatial / Semantic neighbors)
-  cluster_index.js         clusters.json loader
-  UAT.md                   Manual acceptance checklist
-reports/screenshots/       Automated walkthrough captures (8 PNGs)
+reports/
+  full/                    Cluster artifacts (cluster_index.json, centroids, labels)
+  archive/                 Archived 3D frontend (galaxy_explorer_frontend/)
+  publication/             Publishable topology report + data release manifest
+  noise_triage/            Noise triage waterfall outputs
+  noise_rescue/            Rescue/recluster outputs
+data/full/                 ids.npy — paper ID to index mapping
 ```
 
-## Run
+## Reusable module: corpus_topology.py
+
+The semantic machinery extracted from the galaxy Flask server into a single-file module with zero web dependencies. Importable from any project that needs embedding-based literature search.
+
+### API
+
+| Function | What it does |
+|---|---|
+| `locate_clusters(query, k)` | Embed query with BioBERT, return top-K matching clusters by cosine |
+| `paper_neighbors(pid, k)` | pgvector halfvec HNSW — semantically similar papers |
+| `papers_in_cluster(cid, k)` | Top papers from a given cluster (ids.npy + labels → DB) |
+| `get_paper(pid)` | Paper metadata from corpus DB (LRU-cached) |
+| `cluster_info(cid)` | Single cluster metadata |
+| `list_clusters(domain, min_size)` | Filterable cluster catalog (270 clusters) |
+
+### Quick self-test
 
 ```sh
-# One-time build steps (requires GPU + DB)
-python3 scripts/build_umap3d.py
-python3 scripts/build_cluster_names.py reports/full/cluster_index.json
-
-# Start server (strict mode — fails if assets/DB missing)
-python3 scripts/serve_viz.py
-# Degraded mode — server starts even with missing prerequisites so /healthz can report
-python3 scripts/serve_viz.py --allow-degraded-startup
-
-# Health check
-curl -fsS http://localhost:8765/healthz | python3 -m json.tool
-
-# Automated smoke (starts server, hits all endpoints, exits 0 on pass)
-python3 scripts/smoke_galaxy.py
-
-# Backend test suite
-python3 -m pytest tests/ -v
-
-# Screenshot walkthrough (starts server, captures 8 key states)
-python3 scripts/screenshot_walkthrough.py
+python3 corpus_topology.py
 ```
 
-## Endpoints
+### Example
 
-`/healthz`, `/points.bin`, `/clusters.json`, `/paper/<id>`, `/paper_at_index/<i>`, `/search`, `/locate`
-plus `/sector_at?x=&y=&z=`, `/neighbors/cluster/<cid>?k=`, `/neighbors/paper/<pid>?k=`.
+```python
+import corpus_topology as ct
 
-`/healthz` returns 200 with `status: ok` when all 9 required checks pass (frontend, manifest, ids.npy, cluster_index, artifact_consistency, centroids_3d, centroids_768d, db, db_schema) or 503 with `status: degraded` listing failures.
+# Find what clusters match a clinical case
+result = ct.locate_clusters("vestibular schwannoma retrosigmoid approach", k=5)
+for c in result["top"]:
+    print(f"cluster {c['cluster_id']}: {c['name']} (cosine={c['cosine']:.4f}, {c['size']:,} papers)")
 
-`/locate` returns `is_subcluster` and `parent_name` fields on each top result for subcluster-aware labeling.
+# Get top papers from the best cluster
+papers = ct.papers_in_cluster(result["top"][0]["cluster_id"], k=10)
 
-## Dependencies
+# Find similar papers to a landmark study
+neighbors = ct.paper_neighbors("some-work-id", k=10)
+```
 
-`numpy`, `flask`, `psycopg[binary,pool]`, `pgvector`, `sentence-transformers`, `cuml` (GPU only, build step). Front end pulls `deck.gl@9` and `three@0.160` from CDN. `playwright` (optional, for screenshot walkthrough).
+### Configuration
+
+Environment variables (all optional — defaults auto-detect from project root):
+
+| Variable | Default |
+|---|---|
+| `CORPUS_TOPOLOGY_CENTROIDS_768D` | `reports/full/cluster_centroids_768d.npy` |
+| `CORPUS_TOPOLOGY_CLUSTER_INDEX` | `reports/full/cluster_index.json` |
+| `CORPUS_TOPOLOGY_IDS_NPY` | `data/full/ids.npy` |
+| `CORPUS_TOPOLOGY_MODEL` | `pritamdeka/S-PubMedBert-MS-MARCO` |
+| `CORPUS_DB_URL` | postgresql://corpus_pipeline:***@127.0.0.1:5432/corpus_pipeline |
+
+### Dependencies
+
+`numpy`, `sentence-transformers`, `psycopg[binary,pool]`, `pgvector`. No Flask, no frontend, no CDN.
+
+## CasePrep integration
+
+`corpus_topology` is imported by `caseprep/mcp_server.py` and exposed as two MCP tools:
+
+- **`search_corpus_semantic`** — free-text semantic search over 270 BioBERT-derived topic clusters. Returns cluster names, terms, domain labels, confidence scores, and optionally top papers per cluster. Fills the gap where FTS5 keyword search fails on terminology mismatches.
+- **`neighbors_paper`** — semantic paper neighbors via pgvector halfvec HNSW. Works like "cited by" but based on content similarity, not citation graphs.
+
+Kill `caseprep-mcp` daemons after updating `mcp_server.py` to pick up new tools:
+```sh
+pkill -f caseprep-mcp
+```
+
+## Build (GPU + DB required)
+
+```sh
+# One-time build steps
+python3 scripts/build_umap3d.py
+python3 scripts/build_cluster_names.py reports/full/cluster_index.json
+```
+
+## Archived: Galaxy Explorer 3D frontend
+
+The 3D WebGL atlas (`reports/full/viz3d/` → `reports/archive/galaxy_explorer_frontend/`) demonstrated spatial literature orientation using deck.gl + Three.js. It has been mothballed in favor of the reusable `corpus_topology` module. The Flask server (`scripts/serve_viz.py`) still runs if you point `VIZ_DIR` at the archive, but the integration path is now the module + MCP tools.
 
 ## Embedding model
 
-`embedding_biobert` is `pritamdeka/S-PubMedBert-MS-MARCO` (sentence-transformers, mean-pooled, 768d). `/locate` and `/neighbors/paper` use it.
+`pritamdeka/S-PubMedBert-MS-MARCO` (sentence-transformers, mean-pooled, 768d).
 
-## Configuration
+## Database
 
-`db.py` reads `CORPUS_DB_URL` (default `postgresql://corpus_pipeline:***@127.0.0.1:5432/corpus_pipeline`).
+PostgreSQL/pgvector (Docker). `CORPUS_DB_URL` defaults to `postgresql://corpus_pipeline:***@127.0.0.1:5432/corpus_pipeline`. Docker-based: `docker.exe` on WSL2, bind to `0.0.0.0`, access via `localhost`.
